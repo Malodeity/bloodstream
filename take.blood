@@ -203,21 +203,42 @@ priv fn concat_column(batches: [arrow.RecordBatch], c: u64, rows: u64) -> arrow.
             )?)
         }
         .Binary(first) => {
-            let data: Vec<u8> = []
-            let offsets = BinaryOffsets.new(first.is_large(), rows)
+            let total: u64 = 0
+            for b in batches { if b.column(c) is .Binary(x) { total += data_span(x).1 - data_span(x).0 } }
+            if !first.is_large() && total > std.i32.MAX.to_u64() { fail arrow.Error.IntegerOverflow }
+            let data: Vec<u8> = Vec.with_capacity(total)
+            let width: u64 = if first.is_large() { 8 } else { 4 }
+            let ends: Vec<u8> = Vec.filled((rows + 1) * width, 0)
+            let at: u64 = 1
             for b in batches {
                 if b.column(c) is .Binary(x) {
-                    for i in 0..x.len() {
-                        if x.is_valid(i) { data.push_bytes(x.bytes_at(i)) }
-                        offsets.push(data.len())?
-                    }
+                    let (from, to) = data_span(x)
+                    shift_ends(bytes_column(x), x.len(), from, data.len(), mut ends.slice_mut(at * width, (at + x.len()) * width))
+                    data.push_bytes(x.data_bytes()[from..to])
+                    at += x.len()
                 }
             }
             arrow.Array.Binary(arrow.BinaryArray.from_parts(
-                binary_kind(first), buffer_of(move offsets.bytes), buffer_of(move data), move nulls, 0, rows,
+                binary_kind(first), buffer_of(move ends), buffer_of(move data), move nulls, 0, rows,
             )?)
         }
         _ => fail Error.UnsupportedType { column: batches[0].schema().fields[c].name.clone() },
+    }
+}
+
+/// Where `x`'s first value starts and its last one ends.
+priv fn data_span(x: arrow.BinaryArray) -> (u64, u64) {
+    if x.len() == 0 { return (0, 0) }
+    (bounds_of(bytes_column(x), 0).0, bounds_of(bytes_column(x), x.len() - 1).1)
+}
+
+/// Write the end offsets of `n` values, moved from starting at `from` to starting at `to`.
+@overflow(wrap)
+priv fn shift_ends(col: BytesColumn, n: u64, from: u64, to: u64, mut dst: [u8]) {
+    if col.large {
+        for i in 0..n { std.bytes.store_u64_le_slice(mut dst, i * 8, bounds_of(col, i).1 - from + to) }
+    } else {
+        for i in 0..n { std.bytes.store_u32_le_slice(mut dst, i * 4, (bounds_of(col, i).1 - from + to).to_u32()) }
     }
 }
 

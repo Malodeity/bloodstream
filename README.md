@@ -12,17 +12,18 @@ Parquet into Blood's standard `arrow.RecordBatch`, so any package that speaks `a
 `marrow` is a Git package: Blood fetches the source and compiles it into your program.
 
 ```sh
-blood pkg add github:OWNER/marrow@v0.1.0
+blood pkg add github:OWNER/marrow@v0.1.0 --caps=Scheduler
 blood pkg add arrow
 ```
 
-You need `arrow` as well if your code names its types, such as `arrow.RecordBatch`.
+`--caps=Scheduler` lets `marrow` use all your cores. You need `arrow` as well if your code names its
+types, such as `arrow.RecordBatch`.
 
 ## Use it
 
 ```blood
 fn sales_by_city(path: str) -> arrow.RecordBatch
-    needs { std.sys.Fs }
+    needs { std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, marrow.Error, marrow.parquet.Error, arrow.Error }
 {
     let file = std.sys.Fs.read(path)?
@@ -34,6 +35,18 @@ fn sales_by_city(path: str) -> arrow.RecordBatch
     marrow.sort_batch(totals, [marrow.SortKey { column: "total", descending: true }])?
 }
 ```
+
+Provide Blood's task pool in `main`:
+
+```blood
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        try { print_sales("sales.parquet")?; 0u8 } catch { _ => 1u8 }
+    }
+}
+```
+
+Set `BLOOD_THREADS` to limit the threads. Results are the same whatever the number.
 
 | Function | Does |
 |---|---|
@@ -50,7 +63,7 @@ To filter rows, use `arrow.filter_batch`.
 ## Rules worth knowing
 
 - Aggregates skip nulls. Null keys form their own group in `group_by`, and never match in `join`.
-- `Sum` over integers fails with `Overflow` instead of wrapping.
+- `Sum` over integers fails with `Overflow` if the total doesn't fit in 64 bits.
 - NaN sorts above every number, and `Min` and `Max` ignore it.
 
 ## Limits
@@ -59,7 +72,7 @@ To filter rows, use `arrow.filter_batch`.
   `INT96`, fixed-length binary and nested columns fail with an error.
 - **Encodings:** plain, dictionary, RLE booleans and `DELTA_BINARY_PACKED`. Codecs: Snappy, Gzip, Zstd or none.
 - **Checksums:** page CRCs aren't checked, so some corruption inside a page goes unnoticed.
-- **Memory:** the whole file and result must fit. Everything runs on one thread.
+- **Memory:** the whole file and result must fit.
 
 ## Licence
 

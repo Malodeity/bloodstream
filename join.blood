@@ -38,10 +38,15 @@ pub fn join(
 
     let fields: Vec<arrow.Field> = []
     let cols: Vec<arrow.Array> = []
-    for i in 0..left.num_columns() {
-        fields.push(left.schema().fields[i].clone())
-        cols.push(if m.in_order { left.column(i).slice(0, left.num_rows())? } else { gather(left.column(i), m.left)? })
+    if m.in_order {
+        let which: Vec<u64> = []
+        for i in 0..left.num_columns() { which.push(i) }
+        let copies = std.tasks.par_map_dynamic(which, 1) { i => try left.column(i).slice(0, left.num_rows()) }
+        for c in move copies { cols.push(c?) }
+    } else {
+        for i in 0..left.num_columns() { cols.push(gather(left.column(i), m.left)?) }
     }
+    for f in left.schema().fields { fields.push(f.clone()) }
     for i in 0..right.num_columns() {
         if right_keys.contains(i) { continue }
         let f = right.schema().fields[i].clone()

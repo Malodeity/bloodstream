@@ -133,10 +133,11 @@ priv fn grow_table(mut t: TagTable) {
 /// Number each distinct tag. Tags must equal exactly when the keys do.
 ///
 /// Each chunk numbers its own tags, then the chunks' distinct tags are numbered together. That
-/// only pays when tags repeat a lot, so the first chunk decides.
+/// only pays when tags repeat a lot, so if the first chunk's don't, [[encode_split]] takes over.
 priv fn encode_tags(tags: [u64]) -> Codes needs { std.tasks.Tasks } {
     let n = tags.len()
-    if n < CHUNK * 2 || encode_run(tags[0..CHUNK]).first_row.len() > CHUNK / 8 { return encode_run(tags) }
+    if n < CHUNK * 2 { return encode_run(tags) }
+    if encode_run(tags[0..CHUNK]).first_row.len() > CHUNK / 8 { return encode_split(tags) }
     let parts = std.tasks.par_map_dynamic(chunks(n), 1) { k => encode_run(tags[k * CHUNK..chunk_end(k, n)]) }
     let rows: Vec<u64> = []
     let distinct: Vec<u64> = []
@@ -165,9 +166,110 @@ priv fn renumber(parts: [Codes], starts: [u64], map: [u32], n: u64) -> Vec<u32> 
     out
 }
 
-/// [[encode_tags]] on one thread.
+priv const SPLIT_BITS: u64 = 6
+
+/// Which of 64 groups a tag's rows go to. Uses the hash's top bits, as tables use the low ones.
+@inline(always)
+priv fn split_of(tag: u64) -> u64 { mix(tag) >> (64 - SPLIT_BITS) }
+
+/// One chunk's tags grouped by split: split `s` is `starts[s]..starts[s + 1]`.
+priv struct Split {
+    priv tags: Vec<u64>,
+    priv rows: Vec<u64>,
+    priv starts: Vec<u64>,
+}
+
 @overflow(wrap)
-priv fn encode_run(tags: [u64]) -> Codes {
+priv fn split_run(tags: [u64], from: u64) -> Split {
+    let n = tags.len()
+    let starts: Vec<u64> = Vec.filled(SPLITS + 1, 0)
+    for i in 0..n { starts[split_of(tags[i]) + 1] += 1 }
+    for s in 0..SPLITS { starts[s + 1] += starts[s] }
+    let at = starts.clone()
+    let tags_out: Vec<u64> = Vec.filled(n, 0)
+    let rows_out: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n {
+        let s = split_of(tags[i])
+        let to = at[s]
+        at[s] = to + 1
+        tags_out[to] = tags[i]
+        rows_out[to] = from + i
+    }
+    Split { tags: move tags_out, rows: move rows_out, starts: move starts }
+}
+
+/// Number mostly distinct tags: deal rows out by hash, so equal tags land together, and number each
+/// split on its own with a table that fits in cache.
+@overflow(wrap)
+priv fn encode_split(tags: [u64]) -> Codes needs { std.tasks.Tasks } {
+    let n = tags.len()
+    let dealt = std.tasks.par_map_dynamic(chunks(n), 1) { k => split_run(tags[k * CHUNK..chunk_end(k, n)], k * CHUNK) }
+    let which: Vec<u64> = []
+    for s in 0..SPLITS { which.push(s) }
+    let parts = std.tasks.par_map_dynamic(which, 1) { s =>
+        let own: Vec<u64> = []
+        let rows: Vec<u64> = []
+        for d in dealt {
+            for i in d.starts[s]..d.starts[s + 1] {
+                own.push(d.tags[i])
+                rows.push(d.rows[i])
+            }
+        }
+        let c = encode_sized(own, own.len())
+        for i in 0..c.first_row.len() { c.first_row[i] = rows[c.first_row[i]] }
+        c
+    }
+    let bases: Vec<u64> = []
+    let count: u64 = 0
+    for p in parts {
+        bases.push(count)
+        count += p.first_row.len()
+    }
+    // Where each chunk's rows begin within each split.
+    let begins: Vec<Vec<u64>> = []
+    let next: Vec<u64> = Vec.filled(SPLITS, 0)
+    for d in dealt {
+        begins.push(next.clone())
+        for s in 0..SPLITS { next[s] += d.starts[s + 1] - d.starts[s] }
+    }
+    // Give every row its split's code, and list each chunk's first appearances in row order.
+    let found = std.tasks.par_map_dynamic(chunks(n), 1) { k =>
+        let at = begins[k].clone()
+        let codes: Vec<u32> = []
+        let firsts: Vec<u32> = []
+        let rows: Vec<u64> = []
+        for row in k * CHUNK..chunk_end(k, n) {
+            let s = split_of(tags[row])
+            let c = parts[s].codes[at[s]].to_u64()
+            at[s] += 1
+            codes.push((bases[s] + c).to_u32())
+            if parts[s].first_row[c] == row {
+                firsts.push((bases[s] + c).to_u32())
+                rows.push(row)
+            }
+        }
+        (codes, firsts, rows)
+    }
+    // Renumber in order of first appearance.
+    let map: Vec<u32> = Vec.filled(count, 0)
+    let first_row: Vec<u64> = Vec.with_capacity(count)
+    for f in found {
+        for i in 0..f.1.len() { map[f.1[i].to_u64()] = (first_row.len() + i).to_u32() }
+        first_row.append_copy(f.2)
+    }
+    let codes: Vec<u32> = Vec.filled(n, 0)
+    std.tasks.par_for_chunks_mut(mut codes.slice_mut(0, n), CHUNK) { k, mut dst =>
+        for i in 0..dst.len() { dst[i] = map[found[k].0[i].to_u64()] }
+    }
+    Codes { codes: move codes, first_row: move first_row }
+}
+
+/// [[encode_tags]] on one thread.
+priv fn encode_run(tags: [u64]) -> Codes { encode_sized(tags, 0) }
+
+/// [[encode_run]] with room for `expected` distinct tags from the start.
+@overflow(wrap)
+priv fn encode_sized(tags: [u64], expected: u64) -> Codes {
     let n = tags.len()
     let codes: Vec<u32> = Vec.filled(n, 0)
     let out: [u32] = codes.slice_mut(0, n)
@@ -188,7 +290,7 @@ priv fn encode_run(tags: [u64]) -> Codes {
         }
         return Codes { codes: move codes, first_row: move first_row }
     }
-    let t = new_table(0)
+    let t = new_table(expected)
     for i in 0..n {
         let tag = tags[i]
         let mask = t.slots.len() / 2 - 1
