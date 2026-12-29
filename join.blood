@@ -1,5 +1,5 @@
 /// Hash joins.
-namespace marrow
+namespace bloodstream
 
 @derive(Copy, Eq, Show)
 pub enum JoinKind {

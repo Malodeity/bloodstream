@@ -1,6 +1,6 @@
 /// Shared error types, exact 128-bit signed integer accumulator, and
 /// Apache Thrift TCompactProtocol decoder for Parquet metadata and page headers.
-namespace marrow.parquet
+namespace bloodstream.parquet
 
 /// Maximum Thrift struct/container nesting depth allowed during decode/skip.
 pub const MAX_THRIFT_DEPTH: u64 = 32

@@ -7,7 +7,7 @@
 /// - Legacy `BIT_PACKED` decoder (1..8 bits, MSB-first).
 /// - `DELTA_BINARY_PACKED` decoder for `INT32` and `INT64` (Parquet V2).
 /// - Bitset helpers (`bitset_fill`, `bitset_count`, `bitset_any_in_range`, `bitset_clear_tail`).
-namespace marrow.parquet
+namespace bloodstream.parquet
 
 /// Compute the number of `u64` words required to hold `n_bits` bits.
 @inline(always)

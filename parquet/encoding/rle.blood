@@ -1,5 +1,5 @@
 /// ULEB128 varint, bit-packed unpackers, and RLE/legacy definition-level decoders.
-namespace marrow.parquet
+namespace bloodstream.parquet
 
 /// Reads ULEB128 from `src` at `pos` via `bind.read_uleb128`; returns `(value, next_pos)`.
 /// Accepts overlong forms up to 10 bytes; fails `.Truncated` on EOF, `.InvalidRle` if byte 10 > 1.

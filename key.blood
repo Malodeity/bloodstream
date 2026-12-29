@@ -1,5 +1,5 @@
 /// Turns key columns into numbers that sort, group and join can work on directly.
-namespace marrow
+namespace bloodstream
 
 priv const SIGN: u64 = 0x8000_0000_0000_0000
 priv const NAN_ORDINAL: u64 = std.u64.MAX

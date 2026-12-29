@@ -1,22 +1,22 @@
-# marrow
+# bloodstream
 
 Parquet to Arrow for [Blood](https://github.com/anomalyco/blood), plus sort, group-by and join.
 
-Blood's own `parquet` package can sum and filter a file but can't hand you its rows. `marrow` reads
+Blood's own `parquet` package can sum and filter a file but can't hand you its rows. `bloodstream` reads
 Parquet into Blood's standard `arrow.RecordBatch`, so any package that speaks `arrow` can use the result.
 
 **Early, like Blood itself.** Built and tested with Blood v0.0.26 on macOS arm64.
 
 ## Add it
 
-`marrow` is a Git package: Blood fetches the source and compiles it into your program.
+`bloodstream` is a Git package: Blood fetches the source and compiles it into your program.
 
 ```sh
-blood pkg add github:OWNER/marrow@v0.1.0 --caps=Scheduler
+blood pkg add github:OWNER/bloodstream@v0.1.0 --caps=Scheduler
 blood pkg add arrow
 ```
 
-`--caps=Scheduler` lets `marrow` use all your cores. You need `arrow` as well if your code names its
+`--caps=Scheduler` lets `bloodstream` use all your cores. You need `arrow` as well if your code names its
 types, such as `arrow.RecordBatch`.
 
 ## Use it
@@ -24,16 +24,16 @@ types, such as `arrow.RecordBatch`.
 ```blood
 fn sales_by_city(path: str) -> arrow.RecordBatch
     needs { std.sys.Fs, std.tasks.Tasks }
-    fails { std.sys.IoError, marrow.Error, marrow.parquet.Error, arrow.Error }
+    fails { std.sys.IoError, bloodstream.Error, bloodstream.parquet.Error, arrow.Error }
 {
     let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer { let _ = try std.ReadMap.close(move file) }
-    let sales = marrow.concat(marrow.read_parquet(file.view_of(), ["city", "amount"])?)?
-    let totals = marrow.group_by(sales, ["city"], [
-        marrow.Agg { op: .Sum, column: "amount", name: "total" },
-        marrow.Agg { op: .CountRows, name: "orders" },
+    let sales = bloodstream.concat(bloodstream.read_parquet(file.view_of(), ["city", "amount"])?)?
+    let totals = bloodstream.group_by(sales, ["city"], [
+        bloodstream.Agg { op: .Sum, column: "amount", name: "total" },
+        bloodstream.Agg { op: .CountRows, name: "orders" },
     ])?
-    marrow.sort_batch(totals, [marrow.SortKey { column: "total", descending: true }])?
+    bloodstream.sort_batch(totals, [bloodstream.SortKey { column: "total", descending: true }])?
 }
 ```
 

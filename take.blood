@@ -1,5 +1,5 @@
 /// Row selection and concatenation.
-namespace marrow
+namespace bloodstream
 
 /// Stands for "no row" in internal row lists; [[gather]] turns it into a null.
 priv const NO_ROW: u64 = std.u64.MAX

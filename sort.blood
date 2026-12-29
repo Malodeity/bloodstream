@@ -1,5 +1,5 @@
 /// Sorting record batches.
-namespace marrow
+namespace bloodstream
 
 /// One column to sort by. Nulls go last unless `nulls_first` is set, in either direction.
 @derive(Eq, Show)

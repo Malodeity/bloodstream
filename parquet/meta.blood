@@ -1,7 +1,7 @@
 /// Apache Parquet metadata structures and Thrift decoders (`FileMetaData`,
 /// `SchemaElement`, `RowGroup`, `ColumnChunk`, `ColumnMetaData`, `Statistics`,
 /// `KeyValue`, and `PageHeader` V1/V2/Dictionary).
-namespace marrow.parquet
+namespace bloodstream.parquet
 
 priv const MAX_SCHEMA_ELEMENTS: u64 = 65536
 priv const MAX_ROW_GROUPS: u64 = 1000000

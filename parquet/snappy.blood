@@ -1,6 +1,6 @@
 /// Parquet page codec dispatch (`UNCOMPRESSED`, `SNAPPY`, `ZSTD`, `GZIP`),
 /// delegating raw Snappy block decompression to `pkg/snappy`.
-namespace marrow.parquet
+namespace bloodstream.parquet
 
 /// Decode a Snappy raw block (with leading varint uncompressed length `target_len`) into `out`
 /// via `pkg/snappy`.

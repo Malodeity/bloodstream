@@ -1,6 +1,6 @@
-/// `marrow`: reads Parquet files into Arrow record batches, and sorts, groups and joins them.
+/// `bloodstream`: reads Parquet files into Arrow record batches, and sorts, groups and joins them.
 Package {
-    name: "marrow"
+    name: "bloodstream"
     version: "0.1.0"
     src: "."
     caps: [.Scheduler]

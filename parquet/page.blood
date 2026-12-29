@@ -1,5 +1,5 @@
 /// Dictionary page loading and data page header/decompression preparation.
-namespace marrow.parquet
+namespace bloodstream.parquet
 
 /// Read a 4-byte little-endian length-prefixed slice at `pos`, advancing `pos` past it.
 /// Precondition: `pos <= src.len()`.

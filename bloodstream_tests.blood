@@ -1,5 +1,5 @@
 /// Tests against a file written by pyarrow, and the null, NaN and overflow rules.
-namespace marrow
+namespace bloodstream
 
 /// Five rows in two row groups (Snappy, dictionary pages), written by pyarrow 25:
 /// city=[Oslo,null,Lima,Oslo,Lima] sales=[10,20,null,-5,7] price=[1.5,2.5,0.5,null,4]

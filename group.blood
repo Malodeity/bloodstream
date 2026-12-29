@@ -1,5 +1,5 @@
 /// Grouped aggregation.
-namespace marrow
+namespace bloodstream
 
 @derive(Copy, Eq, Show)
 pub enum AggOp {

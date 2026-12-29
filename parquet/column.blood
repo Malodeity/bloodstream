@@ -1,5 +1,5 @@
 /// Decodes one Parquet column chunk into an Arrow array.
-namespace marrow.parquet
+namespace bloodstream.parquet
 
 /// Decode buffers reused across pages.
 priv struct QueryScratch {

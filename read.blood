@@ -1,5 +1,5 @@
 /// Reads Parquet files into Arrow record batches.
-namespace marrow
+namespace bloodstream
 
 /// What can go wrong outside Parquet decoding and Arrow itself.
 @derive(Eq, Show)
@@ -9,6 +9,8 @@ pub enum Error {
     UnsupportedType { column: str },
     /// Join key columns differ in number or type.
     KeyMismatch,
+    /// A filter compares a column with a constant of the wrong kind, or one that can't be read.
+    FilterMismatch { column: str },
     /// Batches passed to [[concat]] have different columns.
     SchemaMismatch,
     /// An integer `Sum` doesn't fit in 64 bits.
