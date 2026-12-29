@@ -28,7 +28,8 @@ priv fn schema_of(meta: parquet.FileMetaData) -> arrow.Schema fails { parquet.Er
     arrow.Schema.new(move fields)
 }
 
-/// Read the named columns, in the order given, as one record batch per row group.
+/// Read the named columns, in the order given, as one record batch per row group. A file without
+/// row groups gives one empty batch, so there's always a schema.
 /// An empty `columns` reads them all. Columns you don't name are never decoded.
 ///
 /// `file` holds the whole file, for example from `std.sys.Fs.mmap_ro_os` or `std.sys.Fs.read`.
@@ -72,5 +73,6 @@ pub fn read_parquet(
             rg += 1
         }
     }
+    if out.is_empty() { out.push(arrow.RecordBatch.new_empty(move schema)?) }
     out
 }

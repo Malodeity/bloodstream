@@ -1,0 +1,639 @@
+/// Writes Arrow record batches as Parquet files.
+namespace bloodstream
+
+@derive(Copy, Eq, Show)
+pub enum Codec { Uncompressed, Snappy, Zstd }
+
+@derive(Copy)
+pub struct WriteOptions {
+    pub codec: Codec = .Snappy,
+    /// Rows per row group. Smaller ones let readers skip more, larger ones compress better.
+    pub row_group_rows: u64 = 122_880,
+}
+
+/// Encode `b` as a whole Parquet file. Save it with, for example, `std.sys.Fs.write_atomic`.
+///
+/// Every column type that [[read_parquet]] gives can be written. Timestamps keep whether they have
+/// a time zone, but not which. Dictionary and fixed-size list columns fail with `UnsupportedType`.
+pub fn write_parquet(b: arrow.RecordBatch, options: WriteOptions = WriteOptions {}) -> Vec<u8> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let schema: Vec<parquet.SchemaElement> = [plain_element("schema", .None, .None, .Some(b.num_columns().to_i32()), .Plain)]
+    let leaves: Vec<Leaf> = []
+    for c in 0..b.num_columns() {
+        let f = b.schema().fields[c].clone()
+        add_field(f, f.name, Leaf { column: c, route: [], path: [], phys: .Int32, logical: .Plain, width: 0, max_def: 0, max_rep: 0 }, mut schema, mut leaves)?
+    }
+    let size = std.num.max(options.row_group_rows, 1)
+    let n = b.num_rows()
+    let jobs: Vec<(u64, u64)> = []
+    for g in 0..(n + size - 1) / size { for l in 0..leaves.len() { jobs.push((g, l)) } }
+    let done = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        let from = j.0 * size
+        let e = Entries { flat: true, from, to: std.num.min(from + size, n), defs: [], reps: [], at: [], rep: 0 }
+        let leaf = leaves.get_view(j.1)
+        let c: Option<Chunk> = if leaf is .Some(l) { shred(b.column(l.column), b.schema().fields[l.column].nullable, l, 0, move e, options.codec) } else { .None }
+        c
+    }
+    let chunks: Vec<Chunk> = []
+    // Only a page over 2 GiB can't be written.
+    for c in move done { chunks.push(c ?? { fail arrow.Error.SizeLimit }) }
+
+    let starts: Vec<u64> = []
+    let at: u64 = 4
+    for c in chunks {
+        starts.push(at)
+        at += c.bytes.len()
+    }
+    let groups: Vec<parquet.RowGroup> = []
+    for g in 0..(n + size - 1) / size {
+        let columns: Vec<parquet.ColumnChunk> = []
+        let total: i64 = 0
+        for l in 0..leaves.len() {
+            let k = g * leaves.len() + l
+            let c = chunks.get_view(k) ?? { fail arrow.Error.SizeLimit }
+            let leaf = leaves.get_view(l) ?? { fail arrow.Error.SizeLimit }
+            total += c.raw.to_i64()
+            columns.push(parquet.ColumnChunk { file_path: .None, file_offset: 0, meta_data: .Some(parquet.ColumnMetaData {
+                phys_type: leaf.phys,
+                encodings: if c.dict_len > 0 { [.Rle, .Plain, .RleDictionary] } else { [.Rle, .Plain] },
+                path_in_schema: leaf.path.clone(),
+                codec: match options.codec { .Uncompressed => .Uncompressed, .Snappy => .Snappy, .Zstd => .Zstd },
+                num_values: c.entries.to_i64(),
+                total_uncompressed_size: c.raw.to_i64(),
+                total_compressed_size: c.bytes.len().to_i64(),
+                data_page_offset: (starts[k] + c.dict_len).to_i64(),
+                index_page_offset: .None,
+                dictionary_page_offset: if c.dict_len > 0 { .Some(starts[k].to_i64()) } else { .None },
+                statistics: .Some(c.stats.clone()),
+            }) })
+        }
+        let rows = std.num.min((g + 1) * size, n) - g * size
+        groups.push(parquet.RowGroup { columns: move columns, total_byte_size: total, num_rows: rows.to_i64(), file_offset: .None, total_compressed_size: .None })
+    }
+
+    let footer: Vec<u8> = []
+    parquet.encode_footer(mut footer, schema, n.to_i64(), groups)
+    let out: Vec<u8> = Vec.filled(at, 0)
+    let _ = std.slice.copy_bytes(mut out[0..4], "PAR1")
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(4, at), BLOCK) { k, mut dst =>
+        let from = 4 + k * BLOCK
+        let to = from + dst.len()
+        let c = first_above(starts, from) - 1
+        let done = from
+        while done < to {
+            let stop = std.num.min(starts[c] + chunks[c].bytes.len(), to)
+            if stop > done {
+                let _ = std.slice.copy_bytes(mut dst[done - from..stop - from], chunks[c].bytes[done - starts[c]..stop - starts[c]])
+                done = stop
+            }
+            c += 1
+        }
+    }
+    out.push_bytes(footer)
+    out
+}
+
+/// A Parquet column to write, and how to get to it.
+priv struct Leaf {
+    priv column: u64,
+    /// Which member to take at each struct on the way.
+    priv route: Vec<u64>,
+    priv path: Vec<str>,
+    priv phys: parquet.PhysicalType,
+    priv logical: parquet.Logical,
+    /// Bytes per value in the file. 0 for booleans and byte arrays.
+    priv width: u64,
+    priv max_def: u8,
+    priv max_rep: u8,
+}
+
+priv fn plain_element(
+    name: str, repetition: Option<parquet.RepetitionType>, phys_type: Option<parquet.PhysicalType>, num_children: Option<i32>, logical: parquet.Logical,
+) -> parquet.SchemaElement {
+    let converted: Option<i32> = match logical {
+        .Text => .Some(0),
+        .List => .Some(3),
+        .Decimal { .. } => .Some(5),
+        .Date => .Some(6),
+        .Integer { bits, signed } => .Some((if signed { 15 } else { 11 }) + match bits { 8 => 0, 16 => 1, 32 => 2, _ => 3 }),
+        _ => .None,
+    }
+    parquet.SchemaElement {
+        phys_type, type_length: .None, repetition, name: name.clone(), num_children, converted_type: converted,
+        scale: .None, precision: .None, field_id: .None, logical,
+    }
+}
+
+/// Add the schema elements for one field, called `name` in the file, and its leaves.
+priv fn add_field(
+    f: arrow.Field, name: str, move at: Leaf, mut schema: Vec<parquet.SchemaElement>, mut leaves: Vec<Leaf>,
+) fails { Error, arrow.Error } {
+    at.path.push(name.clone())
+    if f.nullable { at.max_def += 1 }
+    if at.path.len() > 60 { fail arrow.Error.SizeLimit }
+    let repetition: Option<parquet.RepetitionType> = .Some(if f.nullable { .Optional } else { .Required })
+    match f.data_type {
+        .Struct { fields } => {
+            if fields.len() == 0 { fail Error.UnsupportedType { column: f.name.clone() } }
+            schema.push(plain_element(name, repetition, .None, .Some(fields.len().to_i32()), .Plain))
+            for i in 0..fields.len() {
+                let route = at.route.clone()
+                route.push(i)
+                add_field(fields[i], fields[i].name, Leaf { route: move route, path: at.path.clone(), ..at }, mut schema, mut leaves)?
+            }
+        }
+        .List { item } | .LargeList { item } => {
+            schema.push(plain_element(name, repetition, .None, .Some(1), .List))
+            schema.push(plain_element("list", .Some(.Repeated), .None, .Some(1), .Plain))
+            at.path.push("list")
+            at.max_def += 1
+            at.max_rep += 1
+            add_field(item.get(), "element", move at, mut schema, mut leaves)?
+        }
+        _ => {
+            let (phys, logical, width) = stored_as(f.data_type) ?? { fail Error.UnsupportedType { column: f.name.clone() } }
+            let e = plain_element(name, repetition, .Some(phys), .None, logical)
+            if phys is .FixedLenByteArray { e.type_length = .Some(width.to_i32()) }
+            schema.push(move e)
+            leaves.push(Leaf { phys, logical, width, ..at })
+        }
+    }
+}
+
+/// How a type is stored: its physical and logical type, and its width.
+priv fn stored_as(dt: arrow.DataType) -> Option<(parquet.PhysicalType, parquet.Logical, u64)> {
+    let out: (parquet.PhysicalType, parquet.Logical, u64) = match dt {
+        .Null => (.Int32, .Null, 4),
+        .Boolean => (.Boolean, .Plain, 0),
+        .Int8 => (.Int32, .Integer { bits: 8, signed: true }, 4),
+        .Int16 => (.Int32, .Integer { bits: 16, signed: true }, 4),
+        .Int32 => (.Int32, .Plain, 4),
+        .Int64 => (.Int64, .Plain, 8),
+        .UInt8 => (.Int32, .Integer { bits: 8, signed: false }, 4),
+        .UInt16 => (.Int32, .Integer { bits: 16, signed: false }, 4),
+        .UInt32 => (.Int32, .Integer { bits: 32, signed: false }, 4),
+        .UInt64 => (.Int64, .Integer { bits: 64, signed: false }, 8),
+        .Float32 => (.Float, .Plain, 4),
+        .Float64 => (.Double, .Plain, 8),
+        .Utf8 | .LargeUtf8 => (.ByteArray, .Text, 0),
+        .Binary | .LargeBinary => (.ByteArray, .Plain, 0),
+        .FixedSizeBinary { byte_width } => if byte_width < 1 { return .None } else { (.FixedLenByteArray, .Plain, byte_width.to_u64()) },
+        .Date32 => (.Int32, .Date, 4),
+        .Time32 { unit: .Millisecond } => (.Int32, .Time(.Millis), 4),
+        .Time64 { unit: .Microsecond } => (.Int64, .Time(.Micros), 8),
+        .Time64 { unit: .Nanosecond } => (.Int64, .Time(.Nanos), 8),
+        .Timestamp { unit, timezone } => {
+            let u: parquet.TimeUnit = match unit { .Second => return .None, .Millisecond => .Millis, .Microsecond => .Micros, .Nanosecond => .Nanos }
+            (.Int64, .Timestamp { unit: u, utc: timezone is .Some(_) }, 8)
+        }
+        .Decimal128 { precision, scale } => {
+            if scale < 0 || scale.to_i32() > precision.to_i32() { return .None }
+            let l: parquet.Logical = .Decimal { precision: precision.to_i32(), scale: scale.to_i32() }
+            if precision <= 9 { (.Int32, l, 4) } else if precision <= NARROW_DIGITS { (.Int64, l, 8) } else { (.FixedLenByteArray, l, 16) }
+        }
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// The rows of one row group on their way down to a leaf. While `flat`, simply `from..to`.
+priv struct Entries {
+    priv flat: bool,
+    priv from: u64,
+    priv to: u64,
+    priv defs: Vec<u8>,
+    priv reps: Vec<u8>,
+    /// The row that each entry has got to, or `NO_ROW` if something around it is null or empty.
+    priv at: Vec<u64>,
+    /// How many lists were passed.
+    priv rep: u8,
+}
+
+/// Work out the levels on the way to leaf `l`, then encode it. `depth` counts the structs passed.
+/// `None` if a page would be too large.
+priv fn shred(a: arrow.Array, nullable: bool, l: Leaf, depth: u64, move e: Entries, codec: Codec) -> Option<Chunk> {
+    let nested = a is .Struct(_) | .List(_)
+    if !nested && e.flat { return encode_leaf(a, l, e, codec) }
+    if e.flat {
+        let n = e.to - e.from
+        e = Entries { flat: false, defs: Vec.filled(n, 0), reps: Vec.filled(n, 0), at: Vec.with_capacity(n), ..e }
+        for r in e.from..e.to { e.at.push(r) }
+    }
+    if nullable {
+        let has_nulls = a.null_count() > 0
+        for i in 0..e.at.len() {
+            if e.at[i] == NO_ROW { continue }
+            if has_nulls && !a.is_valid(e.at[i]) { e.at[i] = NO_ROW } else { e.defs[i] += 1 }
+        }
+    }
+    match a {
+        .Struct(x) => {
+            let i = l.route[depth]
+            shred(x.column(i), x.fields()[i].nullable, l, depth + 1, move e, codec)
+        }
+        .List(x) => {
+            let out = Entries { flat: false, from: 0, to: 0, defs: [], reps: [], at: [], rep: e.rep + 1 }
+            for i in 0..e.at.len() {
+                let (from, to) = range_at(x, e.at[i])
+                if from == to {
+                    out.defs.push(e.defs[i])
+                    out.reps.push(e.reps[i])
+                    out.at.push(NO_ROW)
+                }
+                for k in from..to {
+                    out.defs.push(e.defs[i] + 1)
+                    out.reps.push(if k == from { e.reps[i] } else { e.rep + 1 })
+                    out.at.push(k)
+                }
+            }
+            shred(x.values(), x.item_field().nullable, l, depth, move out, codec)
+        }
+        _ => encode_leaf(a, l, e, codec),
+    }
+}
+
+/// One encoded column chunk.
+priv struct Chunk {
+    priv bytes: Vec<u8>,
+    /// How much of `bytes` is the dictionary page.
+    priv dict_len: u64,
+    /// The size before compression.
+    priv raw: u64,
+    priv entries: u64,
+    priv stats: parquet.Statistics,
+}
+
+priv const PAGE_BYTES: u64 = 1 << 20
+/// Rows looked at to tell if a dictionary is worth building.
+priv const DICT_SAMPLE: u64 = 1024
+
+/// A chunk's values, ready to be cut into pages.
+priv enum Stored {
+    /// Plain values, end to end.
+    Fixed(Vec<u8>),
+    /// Codes of this many bits into the dictionary.
+    Codes(Vec<u32>, u64),
+    Bools,
+    Bytes,
+}
+
+priv fn encode_leaf(a: arrow.Array, l: Leaf, e: Entries, codec: Codec) -> Option<Chunk> {
+    // Which rows hold values. When all of `from..to` do, `rows` stays empty.
+    let n = if e.flat { e.to - e.from } else { e.at.len() }
+    let rows: Vec<u64> = []
+    let present: Vec<bool> = []
+    let whole = e.flat && a.null_count() == 0
+    if !whole {
+        present = if e.flat { valid_rows(a, [], e.from, n) } else { valid_rows(a, e.at, 0, n) }
+        rows = Vec.filled(n + 1, 0)
+        let m: u64 = 0
+        for i in 0..n {
+            rows[m] = if e.flat { e.from + i } else { e.at[i] }
+            m += if present[i] { 1 } else { 0 }
+        }
+        rows.truncate(m)
+    }
+    let m = if whole { n } else { rows.len() }
+    let base = e.from
+
+    let stats = parquet.Statistics { ..NO_STATS }
+    stats.null_count = .Some((n - m).to_i64())
+    let raw: u64 = 0
+    let out: Vec<u8> = []
+    let packer = Packer { codec, snappy: snappy.CompressScratch.new(), zstd: std.compress.zstd.CompressScratch.new(), buf: [] }
+
+    let stored: Stored = .Bools
+    let dict_len: u64 = 0
+    match a {
+        .Binary(x) => {
+            let col = bytes_column(x)
+            stored = .Bytes
+            if string_codes(col, rows, base, m) is .Some(c) {
+                let page: Vec<u8> = []
+                for r in c.first_row { push_bytes_value(col, r, mut page) }
+                raw += pack_page(mut packer, page, c.first_row.len(), .None, mut out)?
+                dict_len = out.len()
+                byte_stats(col, c.first_row, 0, c.first_row.len(), mut stats)
+                stored = .Codes(c.codes.clone(), code_bits(c))
+            } else {
+                byte_stats(col, rows, base, m, mut stats)
+            }
+        }
+        .Boolean(x) => {
+            let (all, some) = (true, false)
+            for i in 0..m {
+                let v = x.value(row_at(rows, base, i))
+                all = all && v
+                some = some || v
+            }
+            if m > 0 { set_stats(mut stats, [if all { 1u8 } else { 0 }], [if some { 1u8 } else { 0 }]) }
+        }
+        _ => {
+            let plain = plain_values(a, l, rows, base, m)
+            if fixed_codes(plain, l.width, m) is .Some(c) {
+                let page: Vec<u8> = Vec.with_capacity(c.first_row.len() * l.width)
+                for r in c.first_row { page.push_bytes(plain[r * l.width..(r + 1) * l.width]) }
+                raw += pack_page(mut packer, page, c.first_row.len(), .None, mut out)?
+                dict_len = out.len()
+                fixed_stats(page, l, mut stats)
+                stored = .Codes(c.codes.clone(), code_bits(c))
+            } else {
+                fixed_stats(plain, l, mut stats)
+                stored = .Fixed(move plain)
+            }
+        }
+    }
+
+    let size = match stored {
+        .Fixed(v) => v.len(),
+        .Codes(_, bits) => m * bits / 8,
+        .Bools => m / 8,
+        .Bytes => if a is .Binary(x) { total_bytes(bytes_column(x), rows, base, m) } else { 0 },
+    }
+    // Pages of about the same number of entries, cut where a row starts.
+    let step = std.num.max(n / (size / PAGE_BYTES + 1) + 1, 1)
+    let from: u64 = 0
+    let v0: u64 = 0
+    loop {
+        let to = std.num.min(from + step, n)
+        while to < n && l.max_rep > 0 && e.reps[to] > 0 { to += 1 }
+        let page: Vec<u8> = []
+        if l.max_rep > 0 { push_levels(e.reps[from..to], l.max_rep, mut page) }
+        let v1 = v0
+        if l.max_def > 0 {
+            if e.flat {
+                let levels: Vec<u32> = Vec.filled(to - from, 1)
+                if !whole { for i in from..to { levels[i - from] = if present[i] { 1 } else { 0 } } }
+                push_runs(levels, 1, mut page)
+            } else {
+                push_levels(e.defs[from..to], l.max_def, mut page)
+            }
+        }
+        if whole { v1 = to } else { for i in from..to { v1 += if present[i] { 1 } else { 0 } } }
+        let encoding: parquet.Encoding = .Plain
+        match stored {
+            .Fixed(v) => page.push_bytes(v[v0 * l.width..v1 * l.width]),
+            .Codes(codes, bits) => {
+                encoding = .RleDictionary
+                page.push(bits.to_u8())
+                parquet.encode_runs(codes[v0..v1], bits, mut page)
+            }
+            .Bools => {
+                let bits = arrow.BitmapBuilder.with_capacity(v1 - v0)
+                if a is .Boolean(x) { for i in v0..v1 { bits.append(x.value(row_at(rows, base, i))) } }
+                page.push_bytes(bits.finish_buffer().as_bytes()[0..(v1 - v0 + 7) / 8])
+            }
+            .Bytes => {
+                if a is .Binary(x) {
+                    let col = bytes_column(x)
+                    for i in v0..v1 { push_bytes_value(col, row_at(rows, base, i), mut page) }
+                }
+            }
+        }
+        raw += pack_page(mut packer, page, to - from, .Some(encoding), mut out)?
+        from = to
+        v0 = v1
+        if from >= n { break }
+    }
+    .Some(Chunk { bytes: move out, dict_len, raw, entries: n, stats: move stats })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn row_at(rows: [u64], base: u64, i: u64) -> u64 { if rows.len() > 0 { rows[i] } else { base + i } }
+
+/// Compression state to reuse between pages.
+priv struct Packer {
+    priv codec: Codec,
+    priv snappy: snappy.CompressScratch,
+    priv zstd: std.compress.zstd.CompressScratch,
+    priv buf: Vec<u8>,
+}
+
+/// Compress and append a page. Returns its size with the header, before compression.
+priv fn pack_page(mut p: Packer, page: [u8], values: u64, encoding: Option<parquet.Encoding>, mut out: Vec<u8>) -> Option<u64> {
+    if page.len() > 2_000_000_000 { return .None }
+    p.buf.clear()
+    let start = out.len()
+    if p.codec is .Uncompressed {
+        parquet.encode_page(mut out, page, page.len(), values, encoding)
+        return .Some(out.len() - start)
+    }
+    if p.codec is .Zstd { let _ = std.compress.zstd.compress_with_scratch_into(page, mut p.zstd, mut p.buf) }
+    else {
+        let done: Option<u64> = try snappy.compress_into(page, mut p.snappy, mut p.buf)
+        let _ = done?
+    }
+    parquet.encode_page(mut out, p.buf, page.len(), values, encoding)
+    .Some(out.len() - start - p.buf.len() + page.len())
+}
+
+priv fn push_levels(levels: [u8], max: u8, mut out: Vec<u8>) {
+    let wide: Vec<u32> = Vec.filled(levels.len(), 0)
+    for i in 0..levels.len() { wide[i] = levels[i].to_u32() }
+    push_runs(wide, parquet.bits_for(max.to_u32()), mut out)
+}
+
+/// Levels with their length in front.
+priv fn push_runs(xs: [u32], bits: u64, mut out: Vec<u8>) {
+    let start = out.len()
+    out.push_u32_le(0)
+    parquet.encode_runs(xs, bits, mut out)
+    let len = (out.len() - start - 4).to_u32()
+    let head: [u8] = out.slice_mut(start, start + 4)
+    std.bytes.store_u32_le_slice(mut head, 0, len)
+}
+
+priv fn push_bytes_value(c: BytesColumn, r: u64, mut out: Vec<u8>) {
+    let v = bytes_of(c, r)
+    out.push_u32_le(v.len().to_u32())
+    out.push_bytes(v)
+}
+
+priv fn total_bytes(c: BytesColumn, rows: [u64], base: u64, m: u64) -> u64 {
+    if m == 0 { return 0 }
+    if rows.len() == 0 { return bounds_of(c, base + m - 1).1 - bounds_of(c, base).0 + m * 4 }
+    let sum = m * 4
+    for r in rows { sum += bounds_of(c, r).1 - bounds_of(c, r).0 }
+    sum
+}
+
+/// Values as the file stores them.
+@overflow(wrap)
+priv fn plain_values(a: arrow.Array, l: Leaf, rows: [u64], base: u64, m: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (src, w): ([u8], u64) = match a {
+        .Primitive(x) => (x.raw_values(), x.byte_width()),
+        .FixedSizeBinary(x) => (x.raw_data(), x.byte_width()),
+        _ => return out,
+    }
+    if w == l.width && !(l.logical is .Decimal { .. }) {
+        if rows.len() == 0 { out.push_bytes(src[base * w..(base + m) * w]) } else {
+            out.resize_u8(m * w, 0)
+            gather_fixed_run(src, w, rows, mut out.slice_mut(0, m * w))
+        }
+        return out
+    }
+    out.resize_u8(m * l.width, 0)
+    let dst: [u8] = out.slice_mut(0, m * l.width)
+    let signed = !(l.logical is .Integer { signed: false, .. })
+    for i in 0..m {
+        let r = row_at(rows, base, i)
+        if w == 16 {
+            let lo = std.bytes.load_u64_le(src, r * 16)
+            if l.width == 16 {
+                std.bytes.store_u64_le_slice(mut dst, i * 16, std.bytes.load_u64_le(src, r * 16 + 8).swap_bytes())
+                std.bytes.store_u64_le_slice(mut dst, i * 16 + 8, lo.swap_bytes())
+            } else if l.width == 8 {
+                std.bytes.store_u64_le_slice(mut dst, i * 8, lo)
+            } else {
+                std.bytes.store_u32_le_slice(mut dst, i * 4, lo.to_u32())
+            }
+        } else {
+            let v: u32 = if w == 1 { if signed { src[r].to_i8().to_i32().to_u32() } else { src[r].to_u32() } }
+                else { let u = std.bytes.load_u16_le(src, r * 2); if signed { u.to_i16().to_i32().to_u32() } else { u.to_u32() } }
+            std.bytes.store_u32_le_slice(mut dst, i * 4, v)
+        }
+    }
+    out
+}
+
+priv fn code_bits(c: Codes) -> u64 { std.num.max(parquet.bits_for((std.num.max(c.first_row.len(), 1) - 1).to_u32()), 1) }
+
+/// Dictionary codes for fixed-width values, if that takes less room than the values.
+priv fn fixed_codes(plain: [u8], w: u64, m: u64) -> Option<Codes> {
+    if m == 0 || (w != 4 && w != 8) { return .None }
+    let dt: arrow.DataType = if w == 4 { .UInt32 } else { .UInt64 }
+    if m > DICT_SAMPLE * 4 {
+        let few: Vec<u8> = []
+        for i in 0..DICT_SAMPLE {
+            let r = i * (m / DICT_SAMPLE)
+            few.push_bytes(plain[r * w..(r + 1) * w])
+        }
+        let tags: Vec<u64> = Vec.filled(DICT_SAMPLE, 0)
+        fill_ordinals(dt, w, few, mut tags.slice_mut(0, DICT_SAMPLE))
+        if encode_run(tags, [], [], 0, .None, 0).first_row.len() > DICT_SAMPLE * 3 / 4 { return .None }
+    }
+    let tags: Vec<u64> = Vec.filled(m, 0)
+    fill_ordinals(dt, w, plain, mut tags.slice_mut(0, m))
+    let c = encode_run(tags, [], [], 0, .None, 0)
+    let k = c.first_row.len()
+    if k * w > PAGE_BYTES || k * w + m * code_bits(c) / 8 >= m * w { return .None }
+    .Some(move c)
+}
+
+/// [[fixed_codes]] for strings.
+priv fn string_codes(col: BytesColumn, rows: [u64], base: u64, m: u64) -> Option<Codes> {
+    if m == 0 { return .None }
+    if m > DICT_SAMPLE * 4 {
+        let few: Vec<u64> = []
+        for i in 0..DICT_SAMPLE { few.push(row_at(rows, base, i * (m / DICT_SAMPLE))) }
+        if number_strings(col, few, 0, DICT_SAMPLE).first_row.len() > DICT_SAMPLE * 3 / 4 { return .None }
+    }
+    let c = number_strings(col, rows, base, m)
+    let size = total_bytes(col, c.first_row, 0, c.first_row.len())
+    if size > PAGE_BYTES || size + m * code_bits(c) / 8 >= total_bytes(col, rows, base, m) { return .None }
+    .Some(move c)
+}
+
+priv fn number_strings(col: BytesColumn, rows: [u64], base: u64, m: u64) -> Codes {
+    let tags: Vec<u64> = Vec.filled(m, 0)
+    let extra: Vec<u64> = Vec.filled(m, 0)
+    let ts: [u64] = tags.slice_mut(0, m)
+    let es: [u64] = extra.slice_mut(0, m)
+    for i in 0..m {
+        let (t, e) = string_tag(col, row_at(rows, base, i))
+        ts[i] = t
+        es[i] = e
+    }
+    encode_run(tags, extra, rows, base, .Some(col), 0)
+}
+
+priv const NO_STATS: parquet.Statistics = parquet.Statistics {
+    has_min_value: false, has_max_value: false, min_value: [], max_value: [],
+    has_legacy_min: false, has_legacy_max: false, legacy_min: [], legacy_max: [],
+    null_count: .None, distinct_count: .None, is_min_value_exact: .None, is_max_value_exact: .None,
+}
+
+priv fn set_stats(mut s: parquet.Statistics, lo: [u8], hi: [u8]) {
+    s.has_min_value = true
+    s.has_max_value = true
+    s.min_value = lo.to_vec()
+    s.max_value = hi.to_vec()
+}
+
+/// The smallest and largest of plain values.
+priv fn fixed_stats(plain: [u8], l: Leaf, mut s: parquet.Statistics) {
+    let w = l.width
+    let m = plain.len() / w
+    if m == 0 { return }
+    if l.phys is .FixedLenByteArray {
+        let signed = l.logical is .Decimal { .. }
+        let (lo, hi): (u64, u64) = (0, 0)
+        for i in 1..m {
+            if bytes_below(plain[i * w..(i + 1) * w], plain[lo * w..(lo + 1) * w], signed) { lo = i }
+            if bytes_below(plain[hi * w..(hi + 1) * w], plain[i * w..(i + 1) * w], signed) { hi = i }
+        }
+        return set_stats(mut s, plain[lo * w..(lo + 1) * w], plain[hi * w..(hi + 1) * w])
+    }
+    let dt: arrow.DataType = match l.phys {
+        .Float => .Float32,
+        .Double => .Float64,
+        .Int32 => if l.logical is .Integer { signed: false, .. } { .UInt32 } else { .Int32 },
+        _ => if l.logical is .Integer { signed: false, .. } { .UInt64 } else { .Int64 },
+    }
+    let lo: u64 = std.u64.MAX
+    let hi: u64 = 0
+    let ords: Vec<u64> = Vec.filled(1024, 0)
+    for k in 0..(m + 1023) / 1024 {
+        let to = std.num.min((k + 1) * 1024, m)
+        let part: [u64] = ords.slice_mut(0, to - k * 1024)
+        fill_ordinals(dt, w, plain[k * 1024 * w..to * w], mut part)
+        for i in 0..part.len() {
+            lo = if part[i] < lo { part[i] } else { lo }
+            hi = if part[i] > hi { part[i] } else { hi }
+        }
+    }
+    // Readers disagree on NaN, so say nothing when there is one.
+    if l.phys is .Float | .Double {
+        if hi == NAN_ORDINAL { return }
+        // Zero may be either one.
+        let least = if lo == SIGN { std.f64.from_bits(SIGN) } else { std.f64.from_bits(float_bits(lo)) }
+        let most = std.f64.from_bits(float_bits(hi))
+        if w == 8 { return set_stats(mut s, le_bytes(least.to_bits(), 8), le_bytes(most.to_bits(), 8)) }
+        return set_stats(mut s, le_bytes(least.to_f32().to_bits().to_u64(), 4), le_bytes(most.to_f32().to_bits().to_u64(), 4))
+    }
+    set_stats(mut s, le_bytes(value_bits(dt, lo), w), le_bytes(value_bits(dt, hi), w))
+}
+
+priv fn le_bytes(x: u64, w: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for k in 0..w { out.push(((x >> (k * 8)) & 255).to_u8()) }
+    out
+}
+
+/// Big-endian order. The first byte of a signed number counts the other way around.
+priv fn bytes_below(a: [u8], b: [u8], signed: bool) -> bool {
+    if signed && (a[0] ^ b[0]) >= 128 { return a[0] >= 128 }
+    std.bytes.cmp(a, b) is .Less
+}
+
+/// The smallest and largest string, unless they're very long.
+priv fn byte_stats(c: BytesColumn, rows: [u64], base: u64, m: u64, mut s: parquet.Statistics) {
+    if m == 0 { return }
+    let (lo, hi) = (row_at(rows, base, 0), row_at(rows, base, 0))
+    let (lo_head, hi_head) = (head_of(c, lo, 0), head_of(c, hi, 0))
+    for i in 1..m {
+        let r = row_at(rows, base, i)
+        // The first 8 bytes nearly always settle it.
+        let h = head_of(c, r, 0)
+        if h < lo_head || (h == lo_head && std.bytes.cmp(bytes_of(c, r), bytes_of(c, lo)) is .Less) {
+            lo = r
+            lo_head = h
+        }
+        if h > hi_head || (h == hi_head && std.bytes.cmp(bytes_of(c, r), bytes_of(c, hi)) is .Greater) {
+            hi = r
+            hi_head = h
+        }
+    }
+    if bytes_of(c, lo).len() <= 1024 && bytes_of(c, hi).len() <= 1024 { set_stats(mut s, bytes_of(c, lo), bytes_of(c, hi)) }
+}
