@@ -251,3 +251,95 @@ test "different strings with the same hash stay apart" {
         assert found == [0, 1, 0]
     }
 }
+
+priv const PEOPLE: str = "name,born,paid\nAna,1990-05-01,12.50\n\"Bo, Jr\",,-3.25\n\"\",2001-12-31,\n"
+
+priv fn text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+test "query filters, groups, sorts and limits across row groups" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let q = Query {
+            filter: .Some(.NotNull { column: "city" }),
+            group: ["city"],
+            aggs: [Agg { op: .Sum, column: "sales", name: "total" }],
+            sort: [SortKey { column: "total", descending: true }],
+        }
+        let got = query(fixture(), q)?
+        assert strs(got, "city")? == [.Some("Lima"), .Some("Oslo")]
+        assert i64s(got, "total") == [.Some(7), .Some(5)]
+        assert text(write_json(query_batch(all_rows()?, q)?)?) == text(write_json(got)?)
+        q.having = .Some(when("total", .Lt, .Int(6)))
+        assert strs(query(fixture(), q)?, "city")? == [.Some("Oslo")]
+    }
+}
+
+test "query finds the first rows and brings their other columns along" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let q = Query { sort: [SortKey { column: "sales", descending: true }], limit: .Some(2), select: ["city", "sales"] }
+        for file in [fixture(), write_parquet(all_rows()?, WriteOptions { row_group_rows: 4 })?] {
+            let got = query(file, q)?
+            assert i64s(got, "sales") == [.Some(20), .Some(10)]
+            assert strs(got, "city")? == [.None, .Some("Oslo")]
+        }
+    }
+}
+
+test "query totals a whole file, nulls aside" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let got = query(fixture(), Query { aggs: [
+            Agg { op: .Sum, column: "sales", name: "sum" },
+            Agg { op: .Min, column: "sales", name: "min" },
+            Agg { op: .Sum, column: "small", name: "small" },
+            Agg { op: .CountRows, name: "rows" },
+        ] })?
+        assert i64s(got, "sum") == [.Some(32)]
+        assert i64s(got, "min") == [.Some(-5)]
+        assert i64s(got, "small") == [.Some(-123)]
+        assert i64s(got, "rows") == [.Some(5)]
+    }
+}
+
+test "every codec writes a Parquet file that reads back the same" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let b = all_rows()?
+        for codec in [Codec.Uncompressed, .Snappy, .Zstd] {
+            let file = write_parquet(b, WriteOptions { codec, row_group_rows: 2 })?
+            let parts = read_parquet(file, [])?
+            assert parts.len() == 3
+            let back = concat(parts)?
+            for i in 0..b.num_columns() { assert back.column(i).data_type() == b.column(i).data_type() }
+            assert text(write_json(back)?) == text(write_json(b)?)
+        }
+    }
+}
+
+test "CSV keeps quotes, nulls, empty strings and types" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let money = arrow.DataType.Decimal128 { precision: 10, scale: 2 }
+        let b = concat(read_csv(std.bytes.of_str(PEOPLE), CsvOptions { types: [("paid", money.clone())] })?)?
+        assert strs(b, "name")? == [.Some("Ana"), .Some("Bo, Jr"), .Some("")]
+        assert b.column(1).data_type() is .Date32
+        assert b.column(2).data_type() == money
+        assert text(write_csv(b)?) == PEOPLE
+        // Decimals survive Parquet too.
+        assert text(write_csv(concat(read_parquet(write_parquet(b)?, [])?)?)?) == PEOPLE
+    }
+}
+
+test "nested JSON survives a trip through Parquet" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let lines = "{\"id\":1,\"tags\":[\"a\",null],\"at\":{\"x\":1.5,\"y\":null}}\n{\"id\":2,\"tags\":[],\"at\":{\"x\":null,\"y\":true}}\n"
+        let b = concat(read_json(std.bytes.of_str(lines))?)?
+        assert text(write_json(b)?) == lines
+        assert text(write_json(concat(read_parquet(write_parquet(b)?, [])?)?)?) == lines
+    }
+}
+
+test "broken CSV and JSON say where" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let csv = try { let _ = read_csv(std.bytes.of_str("a,b\n1,2\n3\n"))?; false } catch { Error.InvalidCsv { .. } => true, _ => false }
+        assert csv
+        let json = try { let _ = read_json(std.bytes.of_str("{\"a\":1}\n{\"a\":"))?; false } catch { Error.InvalidJson { .. } => true, _ => false }
+        assert json
+    }
+}
