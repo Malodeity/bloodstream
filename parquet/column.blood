@@ -79,15 +79,22 @@ priv fn for_each_valid(pp: PreparedPage, def_bits: [u64], f: (u64, u64) -> () fa
     }
 }
 
-priv fn append_validity(pp: PreparedPage, def_bits: [u64], mut nulls: arrow.NullBuilder) {
-    if pp.all_valid {
-        nulls.append_n_valid(pp.num_values)
-    } else if pp.non_null == 0 {
-        nulls.append_n_null(pp.num_values)
-    } else {
-        for i in 0..pp.num_values {
-            if (def_bits[i >> 6] >> (i & 63)) & 1 == 1 { nulls.append_valid() } else { nulls.append_null() }
-        }
+/// Set the bits of a page's valid rows, the first of which is bit `at`.
+@overflow(wrap)
+priv fn append_validity(pp: PreparedPage, def_bits: [u64], at: u64, mut bits: Vec<u8>) {
+    // Eight bytes more than needed, so whole words can be written.
+    bits.resize_u8((at + pp.num_values + 7) / 8 + 8, 0)
+    let n = bits.len()
+    let dst: [u8] = bits.slice_mut(0, n)
+    let shift = at % 8
+    for w in 0..bitset_words(pp.num_values) {
+        let left = pp.num_values - w * 64
+        let word: u64 = if pp.all_valid { std.u64.MAX } else { def_bits[w] }
+        if left < 64 { word &= (1u64 << left) - 1 }
+        let to = at / 8 + w * 8
+        std.bytes.store_u64_le_slice(mut dst, to, std.bytes.load_u64_le(dst, to) | (word << shift))
+        // The bits pushed out of the top belong in the next byte.
+        if shift > 0 && left > 64 - shift { dst[to + 8] |= (word >> (64 - shift)).to_u8() }
     }
 }
 
@@ -148,12 +155,15 @@ priv fn decode_dict_codes(payload: [u8], count: u64, mut codes: Vec<u32>) fails 
     let _ = decode_rle_u32(payload[1..payload.len()], payload[0].to_u64(), count, mut codes)?
 }
 
-/// Append one string or binary value and its end offset.
+/// Copy `src[from..from + len]` to `dst[at..]`. Short values go as whole words where there is room.
 @inline(always)
-priv fn push_value(mut data: Vec<u8>, mut offsets: Vec<u8>, bytes: [u8]) fails { Error } {
-    data.push_bytes(bytes)
-    if data.len() > 2_147_483_647 { fail .SizeLimit }
-    offsets.push_u32_le(data.len().to_u32())
+priv fn copy_value(src: [u8], from: u64, len: u64, mut dst: [u8], at: u64) {
+    if len <= 16 && from + 16 <= src.len() && at + 16 <= dst.len() {
+        std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(src, from))
+        std.bytes.store_u64_le_slice(mut dst, at + 8, std.bytes.load_u64_le(src, from + 8))
+    } else {
+        let _ = std.slice.copy_bytes(mut dst[at..at + len], src[from..from + len])
+    }
 }
 
 /// Decode column `col` of row group `rg` into an Arrow array.
@@ -185,8 +195,11 @@ pub fn read_column(
 
     let sc = QueryScratch { zstd: std.compress.zstd.DecompressScratch.new() }
     let scan = ChunkScan {}
-    let nulls = arrow.NullBuilder.new()
+    // Empty until the first null.
+    let valid: Vec<u8> = []
     let values: Vec<u8> = []
+    // A corrupt file can claim any number of rows, so reserve no more than its size makes likely.
+    values.reserve_u8(std.num.min(rows * width, clen * 64))
     let offsets: Vec<u8> = []
     let bools = arrow.BitmapBuilder.new()
     if pt == .ByteArray { offsets.push_u32_le(0) }
@@ -197,8 +210,13 @@ pub fn read_column(
         let body = chunk[b0..b1]
         let pp = prepare_data_page(hdr, body, cm.codec, is_optional, mut sc)?
         if pp.num_values == 0 { continue }
+        if !pp.all_valid || valid.len() > 0 {
+            if valid.len() == 0 && seen > 0 {
+                append_validity(PreparedPage { num_values: seen, non_null: seen, all_valid: true, ..pp }, [], 0, mut valid)
+            }
+            append_validity(pp, sc.def_bits, seen, mut valid)
+        }
         seen += pp.num_values
-        append_validity(pp, sc.def_bits, mut nulls)
         let pay = page_payload(pp, body, sc.page_buf.view_of())
         if width > 0 {
             let at = values.len()
@@ -224,7 +242,10 @@ pub fn read_column(
         }
     }
 
-    let nulls = nulls.finish()
+    let nulls = if valid.len() == 0 { arrow.NullBuffer.none(rows) } else {
+        valid.truncate((rows + 7) / 8)
+        arrow.NullBuffer.from_buffer(buffer_of(move valid), 0, rows)?
+    }
     if pt == .Boolean {
         return arrow.Array.Boolean(arrow.BooleanArray.from_parts(bools.finish_buffer(), move nulls, 0, rows)?)
     }
@@ -294,31 +315,58 @@ priv fn append_bytes_page(
     mut data: Vec<u8>,
     mut offsets: Vec<u8>,
 ) fails { Error } {
-    offsets.reserve(pp.num_values * 4)
+    let first = offsets.len()
+    offsets.resize_u8(first + pp.num_values * 4, 0)
+    let ends: [u8] = offsets.slice_mut(first, first + pp.num_values * 4)
+    let at = data.len()
     let next: u64 = 0
     if pp.encoding == .Plain {
+        // Every value comes with 4 bytes of length.
+        if pp.non_null > pay.len() / 4 { fail .Truncated }
+        let end = at + pay.len() - pp.non_null * 4
+        if end > 2_147_483_647 { fail .SizeLimit }
+        data.resize_u8(end, 0)
+        let dst: [u8] = data.slice_mut(0, end)
         let pos: u64 = 0
         for_each_valid(pp, def_bits) { row, _ =>
-            for _ in next..row { offsets.push_u32_le(data.len().to_u32()) }
-            let .Some(value) = read_len_prefixed(pay, mut pos) else { fail Error.Truncated }
-            push_value(mut data, mut offsets, value)?
+            for i in next..row { std.bytes.store_u32_le_slice(mut ends, i * 4, at.to_u32()) }
+            if pos + 4 > pay.len() { fail Error.Truncated }
+            let len = std.bytes.load_u32_le(pay, pos).to_u64()
+            pos += 4
+            if len > pay.len() - pos || len > end - at { fail Error.Truncated }
+            copy_value(pay, pos, len, mut dst, at)
+            pos += len
+            at += len
+            std.bytes.store_u32_le_slice(mut ends, row * 4, at.to_u32())
             next = row + 1
         }
+        data.truncate(at)
     } else if pp.encoding == .PlainDictionary || pp.encoding == .RleDictionary {
         if pp.non_null > 0 {
             if dict_len is .None { fail .InvalidDictionary }
             decode_dict_codes(pay, pp.non_null, mut codes)?
         }
         let n = dict_len ?? 0
-        for_each_valid(pp, def_bits) { row, v =>
-            for _ in next..row { offsets.push_u32_le(data.len().to_u32()) }
+        let end = at
+        for v in 0..pp.non_null {
             let code = codes[v].to_u64()
-            if code >= n { fail Error.InvalidDictionary }
-            push_value(mut data, mut offsets, dict_data[dict_off[code]..dict_off[code + 1]])?
+            if code >= n { fail .InvalidDictionary }
+            end += dict_off[code + 1] - dict_off[code]
+        }
+        if end > 2_147_483_647 { fail .SizeLimit }
+        data.resize_u8(end, 0)
+        let dst: [u8] = data.slice_mut(0, end)
+        for_each_valid(pp, def_bits) { row, v =>
+            for i in next..row { std.bytes.store_u32_le_slice(mut ends, i * 4, at.to_u32()) }
+            let code = codes[v].to_u64()
+            let len = dict_off[code + 1] - dict_off[code]
+            copy_value(dict_data, dict_off[code], len, mut dst, at)
+            at += len
+            std.bytes.store_u32_le_slice(mut ends, row * 4, at.to_u32())
             next = row + 1
         }
     } else {
         fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
     }
-    for _ in next..pp.num_values { offsets.push_u32_le(data.len().to_u32()) }
+    for i in next..pp.num_values { std.bytes.store_u32_le_slice(mut ends, i * 4, at.to_u32()) }
 }

@@ -240,13 +240,12 @@ test "keys that rarely repeat group, sort and join correctly" {
 test "different strings with the same hash stay apart" {
     let a = arrow.Array.from_strs(["a string of 25 characters", "another one that is 25 in", "a string of 25 characters"])?
     if a is .Binary(x) {
-        let t = string_tags(x, 0, 3)
+        let t = string_tags(x, bytes_column(x), 0, 3)
         assert t.extra[0] == t.extra[1]
         // Real collisions are too hard to find, so pretend.
         let c = encode_run([9, 9, 9], t.extra, [], 0, .Some(bytes_column(x)), 0)
         assert c.codes == [0, 1, 0]
-        let slots = fresh_slots([9, 9], 64)
-        let table = KeyTable { slots: move slots, tags: [9, 9], extra: [t.extra[0], t.extra[1]], rows: [0, 1] }
+        let table = key_table(Tags { tags: [9, 9, 9], extra: t.extra.clone() }, .Some(bytes_column(x)), [0, 1])
         let found: Vec<u32> = [NO_CODE, NO_CODE, NO_CODE]
         look_up(table, .Some(bytes_column(x)), [9, 9, 9], t.extra, .Some(bytes_column(x)), 0, mut found.slice_mut(0, 3))
         assert found == [0, 1, 0]

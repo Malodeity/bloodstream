@@ -126,6 +126,22 @@ priv fn float_ordinal(bits: u64) -> u64 {
     if bits & SIGN != 0 { bits ^ std.u64.MAX } else { bits | SIGN }
 }
 
+/// The bits of the value behind an ordinal from [[fill_ordinals]], in as many low bytes as `dt` has.
+/// `-0.0` comes back as `0.0`.
+priv fn value_bits(dt: arrow.DataType, ord: u64) -> u64 {
+    match dt {
+        .Float64 => float_bits(ord),
+        .Float32 => std.f64.from_bits(float_bits(ord)).to_f32().to_bits().to_u64(),
+        .Boolean | .UInt8 | .UInt16 | .UInt32 | .UInt64 => ord,
+        _ => ord ^ SIGN,
+    }
+}
+
+/// Undo [[float_ordinal]].
+priv fn float_bits(ord: u64) -> u64 {
+    if ord == NAN_ORDINAL { 0x7ff8_0000_0000_0000 } else if ord & SIGN != 0 { ord ^ SIGN } else { ord ^ std.u64.MAX }
+}
+
 /// Whether each row is valid: `rows[i]`, or `base + i` when `rows` is empty. `NO_ROW` isn't.
 priv fn valid_rows(a: arrow.Array, rows: [u64], base: u64, n: u64) -> Vec<bool> {
     match a {
@@ -150,7 +166,9 @@ priv fn read_valid(v: arrow.NullView, rows: [u64], base: u64, n: u64) -> Vec<boo
     if rows.len() > 0 {
         for i in 0..n { dst[i] = rows[i] != NO_ROW && (!bitmap || v.is_valid(rows[i])) }
     } else if bitmap {
-        for i in 0..n { dst[i] = v.is_valid(base + i) }
+        let bits = v.raw_bytes()
+        let at = v.bit_offset() + base
+        for i in 0..n { dst[i] = (bits[(at + i) / 8] >> ((at + i) % 8).to_u8()) & 1 == 1 }
     }
     out
 }
@@ -178,10 +196,12 @@ priv struct BytesColumn {
     priv data: [u8],
     priv base: u64,
     priv large: bool,
+    /// Bytes that every string starts with alike. Keys leave them out. See [[key_bytes]].
+    priv skip: u64,
 }
 
 priv fn bytes_column(a: arrow.BinaryArray) -> BytesColumn from { a } {
-    BytesColumn { offsets: a.offsets_bytes(), data: a.data_bytes(), base: a.offset(), large: a.is_large() }
+    BytesColumn { offsets: a.offsets_bytes(), data: a.data_bytes(), base: a.offset(), large: a.is_large(), skip: 0 }
 }
 
 @inline(always)
@@ -201,6 +221,64 @@ priv fn bytes_of(c: BytesColumn, i: u64) -> [u8] from { c } {
     c.data[from..to]
 }
 
+/// Where string `i` starts, after the bytes all strings share.
+@inline(always)
+priv fn start_of(c: BytesColumn, i: u64) -> u64 { bounds_of(c, i).0 + c.skip }
+
+/// The column with `skip` set to what rows `from..to` share, so that more keys fit in a tag. Leaves
+/// it at zero when strings are `short` bytes or less on average, as there is little to gain.
+priv fn key_bytes(x: arrow.BinaryArray, from: u64, to: u64, short: u64) -> BytesColumn from { x } {
+    let c = bytes_column(x)
+    if from == to || (bounds_of(c, to - 1).1 - bounds_of(c, from).0) / (to - from) <= short { return c }
+    let .Some(lead) = lead_row(x, from, to) else { return c }
+    c.skip = shared_with(x, bytes_of(c, lead), from, to)
+    c
+}
+
+/// [[key_bytes]] for a whole column, on all cores.
+priv fn all_key_bytes(x: arrow.BinaryArray) -> BytesColumn from { x } needs { std.tasks.Tasks } {
+    let c = bytes_column(x)
+    if x.len() == 0 || (bounds_of(c, x.len() - 1).1 - bounds_of(c, 0).0) / x.len() <= 15 { return c }
+    let .Some(lead) = lead_row(x, 0, x.len()) else { return c }
+    c.skip = all_shared_with(x, bytes_of(c, lead))
+    c
+}
+
+priv fn all_shared_with(x: arrow.BinaryArray, lead: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let least = lead.len()
+    let each = std.tasks.par_map_dynamic(chunks(x.len()), 1) { k => shared_with(x, lead, k * CHUNK, chunk_end(k, x.len())) }
+    for l in each { if l < least { least = l } }
+    least
+}
+
+/// The first row that isn't null.
+priv fn lead_row(x: arrow.BinaryArray, from: u64, to: u64) -> Option<u64> {
+    for i in from..to { if x.is_valid(i) { return .Some(i) } }
+    .None
+}
+
+/// How many leading bytes of `lead` every string of rows `from..to` starts with. Nulls don't count.
+priv fn shared_with(x: arrow.BinaryArray, lead: [u8], from: u64, to: u64) -> u64 {
+    let c = bytes_column(x)
+    let has_nulls = x.null_count() > 0
+    let len = lead.len()
+    for i in from..to {
+        if len == 0 { break }
+        if has_nulls && !x.is_valid(i) { continue }
+        let s = bytes_of(c, i)
+        // Nearly every row that shares anything shares it all, so test for that first.
+        if len >= 8 && len <= 16 && s.len() >= len
+            && std.bytes.load_u64_le(s, 0) == std.bytes.load_u64_le(lead, 0)
+            && std.bytes.load_u64_le(s, len - 8) == std.bytes.load_u64_le(lead, len - 8) { continue }
+        let most = if s.len() < len { s.len() } else { len }
+        let k: u64 = 0
+        while k + 8 <= most && std.bytes.load_u64_le(s, k) == std.bytes.load_u64_le(lead, k) { k += 8 }
+        while k < most && s[k] == lead[k] { k += 1 }
+        len = k
+    }
+    len
+}
+
 /// Keys as numbers. Two rows have the same key when their `tags` and, for strings, their `extra`
 /// words are equal and, if `extra` has its top bit set, their bytes are too.
 priv struct Tags {
@@ -218,7 +296,8 @@ priv const NULL_EXTRA: u64 = 0x7f00_0000_0000_0000
 @inline(always)
 @overflow(wrap)
 priv fn string_tag(c: BytesColumn, i: u64) -> (u64, u64) {
-    let (from, to) = bounds_of(c, i)
+    let (start, to) = bounds_of(c, i)
+    let from = start + c.skip
     let len = to - from
     if len > 15 { return (std.hash.wyhash(c.data[from..to], 0), len | SIGN) }
     let lo: u64 = 0
@@ -242,9 +321,8 @@ priv fn string_tag(c: BytesColumn, i: u64) -> (u64, u64) {
     (lo ^ (hi * 0xa076_1d64_78bd_642f), hi)
 }
 
-/// Tags for rows `from..to` of a string column.
-priv fn string_tags(x: arrow.BinaryArray, from: u64, to: u64) -> Tags {
-    let c = bytes_column(x)
+/// Tags for rows `from..to` of `x`, whose bytes are `c`.
+priv fn string_tags(x: arrow.BinaryArray, c: BytesColumn, from: u64, to: u64) -> Tags {
     let n = to - from
     let has_nulls = x.null_count() > 0
     let tags: Vec<u64> = Vec.filled(n, 0)
@@ -259,18 +337,16 @@ priv fn string_tags(x: arrow.BinaryArray, from: u64, to: u64) -> Tags {
     Tags { tags: move tags, extra: move extra }
 }
 
-/// Whether rows `i` of `a` and `j` of `b`, both `len` bytes and at least 8, are the same.
+/// Whether the `len` bytes at `p` of `a` and at `q` of `b` are the same. `len` is at least 8.
 @inline(always)
 @overflow(wrap)
-priv fn same_bytes(a: BytesColumn, i: u64, b: BytesColumn, j: u64, len: u64) -> bool {
-    let p = bounds_of(a, i).0
-    let q = bounds_of(b, j).0
+priv fn same_bytes(a: [u8], p: u64, b: [u8], q: u64, len: u64) -> bool {
     let k: u64 = 0
     while k + 8 < len {
-        if std.bytes.load_u64_le(a.data, p + k) != std.bytes.load_u64_le(b.data, q + k) { return false }
+        if std.bytes.load_u64_le(a, p + k) != std.bytes.load_u64_le(b, q + k) { return false }
         k += 8
     }
-    std.bytes.load_u64_le(a.data, p + len - 8) == std.bytes.load_u64_le(b.data, q + len - 8)
+    std.bytes.load_u64_le(a, p + len - 8) == std.bytes.load_u64_le(b, q + len - 8)
 }
 
 /// Number each distinct tag on one thread. Tag `i` belongs to row `rows[i]`, or to `base + i` when
@@ -284,11 +360,13 @@ priv fn encode_run(tags: [u64], extra: [u64], rows: [u64], base: u64, check: Opt
     // much faster than comparing along the way, as the reads don't wait for each other. Two strings
     // with the same hash are as good as impossible unless made on purpose, but are still told apart.
     let c = encode_hashed(tags, extra, rows, base, .None, expected)
+    let firsts: Vec<u64> = Vec.with_capacity(c.first_row.len())
+    for r in c.first_row { firsts.push(start_of(col, r)) }
     for i in 0..tags.len() {
         if extra[i] & SIGN == 0 { continue }
-        let first = c.first_row[c.codes[i].to_u64()]
-        let row = if rows.len() > 0 { rows[i] } else { base + i }
-        if first != row && !same_bytes(col, first, col, row, extra[i] ^ SIGN) {
+        let first = firsts[c.codes[i].to_u64()]
+        let at = start_of(col, if rows.len() > 0 { rows[i] } else { base + i })
+        if first != at && !same_bytes(col.data, first, col.data, at, extra[i] ^ SIGN) {
             return encode_hashed(tags, extra, rows, base, check, expected)
         }
     }
@@ -331,8 +409,10 @@ priv fn encode_hashed(tags: [u64], extra: [u64], rows: [u64], base: u64, check: 
     let first_tag: Vec<u64> = []
     let first_extra: Vec<u64> = []
     let strings = extra.len() > 0
+    // Even with no guess, start with some room, as growing costs more than an empty table.
+    let room = std.num.max(expected + expected / 2, n / 8)
     let cap: u64 = 64
-    while cap < expected + expected / 2 { cap *= 2 }
+    while cap < room { cap *= 2 }
     let slots: Vec<u64> = Vec.filled(cap, 0)
     for i in 0..n {
         let tag = tags[i]
@@ -368,7 +448,7 @@ priv fn encode_hashed(tags: [u64], extra: [u64], rows: [u64], base: u64, check: 
 @inline(always)
 priv fn same_long(check: Option<BytesColumn>, extra: u64, a: u64, b: u64) -> bool {
     if extra & SIGN == 0 { return true }
-    if check is .Some(c) { return same_bytes(c, a, c, b, extra ^ SIGN) }
+    if check is .Some(c) { return same_bytes(c.data, start_of(c, a), c.data, start_of(c, b), extra ^ SIGN) }
     true
 }
 
@@ -579,11 +659,14 @@ priv fn encode_split(t: Tags, check: Option<BytesColumn>) -> Codes needs { std.t
 }
 
 /// Number a string column's values. Nulls get a code like any other value.
-priv fn encode_strings(x: arrow.BinaryArray) -> Codes needs { std.tasks.Tasks } { encode(all_string_tags(x), .Some(bytes_column(x))) }
+priv fn encode_strings(x: arrow.BinaryArray) -> Codes needs { std.tasks.Tasks } {
+    let c = all_key_bytes(x)
+    encode(all_string_tags(x, c), .Some(c))
+}
 
-priv fn all_string_tags(x: arrow.BinaryArray) -> Tags needs { std.tasks.Tasks } {
+priv fn all_string_tags(x: arrow.BinaryArray, c: BytesColumn) -> Tags needs { std.tasks.Tasks } {
     let n = x.len()
-    let parts = std.tasks.par_map_dynamic(chunks(n), 1) { k => string_tags(x, k * CHUNK, chunk_end(k, n)) }
+    let parts = std.tasks.par_map_dynamic(chunks(n), 1) { k => string_tags(x, c, k * CHUNK, chunk_end(k, n)) }
     let tags: Vec<Vec<u64>> = []
     let extra: Vec<Vec<u64>> = []
     for p in move parts {
@@ -601,8 +684,9 @@ priv fn plain(move tags: Vec<u64>) -> Tags { Tags { tags: move tags, extra: [] }
 priv fn exact_tags(a: arrow.Array, from: u64, to: u64) -> Option<Vec<u64>> {
     let n = to - from
     if a is .Binary(x) {
-        let t = string_tags(x, from, to)
-        return .Some(widen(encode_run(t.tags, t.extra, [], from, .Some(bytes_column(x)), 0).codes))
+        let c = key_bytes(x, from, to, 15)
+        let t = string_tags(x, c, from, to)
+        return .Some(widen(encode_run(t.tags, t.extra, [], from, .Some(c), 0).codes))
     }
     let tags = exact_numbers(a, from, to)?
     if a.null_count() == 0 { return .Some(move tags) }
@@ -635,7 +719,7 @@ priv fn widen(codes: [u32]) -> Vec<u64> {
 }
 
 /// Where one key column's values sit in a packed tag. A value `v` becomes `v - lo + 1`, and null 0.
-/// For strings, `codes` stand in for the values.
+/// If there are `codes`, they are what goes in the tag.
 priv struct KeyPart {
     priv lo: u64,
     priv size: u64,
@@ -644,20 +728,41 @@ priv struct KeyPart {
 
 /// The lowest and highest ordinal among valid rows `from..to` of a number column.
 priv fn ordinal_range(a: arrow.Array, from: u64, to: u64) -> (u64, u64) {
-    let tags = exact_numbers(a, from, to) ?? []
-    if a.null_count() == 0 {
-        let (lo, span) = tag_range(tags)
-        return (lo, lo + span)
-    }
-    let ok = valid_rows(a, [], from, tags.len())
+    let ok: Vec<bool> = if a.null_count() == 0 { [] } else { valid_rows(a, [], from, to - from) }
+    valid_range(exact_numbers(a, from, to) ?? [], ok)
+}
+
+priv fn valid_range(tags: [u64], ok: [bool]) -> (u64, u64) {
     let lo: u64 = std.u64.MAX
     let hi: u64 = 0
-    for i in 0..tags.len() {
-        if !ok[i] { continue }
-        if tags[i] < lo { lo = tags[i] }
-        if tags[i] > hi { hi = tags[i] }
+    if ok.len() == 0 {
+        for t in tags {
+            lo = if t < lo { t } else { lo }
+            hi = if t > hi { t } else { hi }
+        }
+    } else {
+        for i in 0..tags.len() {
+            let low = if ok[i] { tags[i] } else { std.u64.MAX }
+            let high = if ok[i] { tags[i] } else { 0 }
+            lo = if low < lo { low } else { lo }
+            hi = if high > hi { high } else { hi }
+        }
     }
     if lo > hi { (0, 0) } else { (lo, hi) }
+}
+
+/// [[part_for]] rows `from..to` of a number column, with codes if they fit.
+@overflow(wrap)
+priv fn number_part(a: arrow.Array, from: u64, to: u64) -> Option<KeyPart> {
+    let tags = exact_numbers(a, from, to)?
+    let ok: Vec<bool> = if a.null_count() == 0 { [] } else { valid_rows(a, [], from, to - from) }
+    let part = part_for(valid_range(tags, ok))?
+    if part.size > std.u32.MAX.to_u64() { return .Some(move part) }
+    let codes: Vec<u32> = Vec.filled(tags.len(), 0)
+    let dst: [u32] = codes.slice_mut(0, tags.len())
+    if ok.len() == 0 { for i in 0..tags.len() { dst[i] = (tags[i] - part.lo + 1).to_u32() } }
+    else { for i in 0..tags.len() { dst[i] = if ok[i] { (tags[i] - part.lo + 1).to_u32() } else { 0 } } }
+    .Some(KeyPart { lo: part.lo, size: part.size, codes: move codes })
 }
 
 /// Room for a range of values and null, or `None` if too big to pack.
@@ -685,7 +790,7 @@ priv fn pack(b: arrow.RecordBatch, at: [u64], parts: [KeyPart], base: u64, from:
         let a = b.column(at[k])
         let size = parts[k].size
         let lo = parts[k].lo
-        if a is .Binary(_) {
+        if parts[k].codes.len() > 0 {
             let codes: [u32] = parts[k].codes[from - base..to - base]
             for i in 0..n { dst[i] = dst[i] * size + codes[i].to_u64() }
             continue
@@ -724,10 +829,11 @@ priv fn plan_packing_run(b: arrow.RecordBatch, at: [u64], from: u64, to: u64) ->
     let parts: Vec<KeyPart> = []
     for i in at {
         if b.column(i) is .Binary(x) {
-            let t = string_tags(x, from, to)
-            let c = encode_run(t.tags, t.extra, [], from, .Some(bytes_column(x)), 0)
+            let k = key_bytes(x, from, to, 15)
+            let t = string_tags(x, k, from, to)
+            let c = encode_run(t.tags, t.extra, [], from, .Some(k), 0)
             parts.push(KeyPart { lo: 0, size: c.first_row.len() + 1, codes: c.codes.clone() })
-        } else { parts.push(part_for(ordinal_range(b.column(i), from, to))?) }
+        } else { parts.push(number_part(b.column(i), from, to)?) }
     }
     if fits(parts) { .Some(move parts) } else { .None }
 }
@@ -778,10 +884,14 @@ priv struct JoinCodes {
 priv fn join_column(l: arrow.Array, r: arrow.Array, name: str) -> JoinCodes needs { std.tasks.Tasks } fails { Error } {
     if r is .Binary(rx) {
         if l is .Binary(lx) {
-            return join_tags(
-                all_string_tags(lx), valid_flags(l), .Some(bytes_column(lx)),
-                all_string_tags(rx), valid_flags(r), .Some(bytes_column(rx)),
-            )
+            // Both sides must leave out the same bytes.
+            let rc = all_key_bytes(rx)
+            let lc = bytes_column(lx)
+            if rc.skip > 0 {
+                if lead_row(rx, 0, rx.len()) is .Some(lead) { rc.skip = all_shared_with(lx, bytes_of(rc, lead)[0..rc.skip]) }
+                lc.skip = rc.skip
+            }
+            return join_tags(all_string_tags(lx, lc), valid_flags(l), .Some(lc), all_string_tags(rx, rc), valid_flags(r), .Some(rc))
         }
     }
     let .Some(lt) = ordinals(l) else { fail .UnsupportedType { column: name.clone() } }
@@ -803,61 +913,87 @@ priv fn look_up_dense(table: [u32], lo: u64, tags: [u64], mut dst: [u32]) {
     }
 }
 
-/// The right side's distinct keys, by code, and a table of slots as in [[encode_hashed]].
+/// The right side's distinct keys and a table of slots as in [[encode_hashed]].
 priv struct KeyTable {
     priv slots: Vec<u64>,
-    priv tags: Vec<u64>,
-    priv extra: Vec<u64>,
-    priv rows: Vec<u64>,
+    /// Four words for each code, so that one read brings in all of them: tag, extra, where the
+    /// string starts, and a spare.
+    priv keys: Vec<u64>,
 }
 
 /// Find the codes of a run of left rows starting at `base`. Strings are compared as in [[encode_run]].
 priv fn look_up(
     t: KeyTable, right: Option<BytesColumn>, tags: [u64], extra: [u64], left: Option<BytesColumn>, base: u64, mut dst: [u32],
 ) {
-    look_up_run(t, .None, tags, extra, .None, base, mut dst)
+    if extra.len() == 0 { return look_up_numbers(t, tags, mut dst) }
     let .Some(l) = left else { return }
     let .Some(r) = right else { return }
+    look_up_strings(t, r, tags, extra, l, base, false, mut dst)
     for i in 0..dst.len() {
         if dst[i] == NO_CODE || extra[i] & SIGN == 0 { continue }
-        if !same_bytes(r, t.rows[dst[i].to_u64()], l, base + i, extra[i] ^ SIGN) {
+        if !same_bytes(r.data, t.keys[dst[i].to_u64() * 4 + 2], l.data, start_of(l, base + i), extra[i] ^ SIGN) {
             for k in 0..dst.len() { dst[k] = NO_CODE }
-            look_up_run(t, right, tags, extra, left, base, mut dst)
+            look_up_strings(t, r, tags, extra, l, base, true, mut dst)
             return
         }
     }
 }
 
 @overflow(wrap)
-priv fn look_up_run(
-    t: KeyTable, right: Option<BytesColumn>, tags: [u64], extra: [u64], left: Option<BytesColumn>, base: u64, mut dst: [u32],
-) {
+priv fn look_up_numbers(t: KeyTable, tags: [u64], mut dst: [u32]) {
     let slots: [u64] = t.slots
-    let own_tags: [u64] = t.tags
-    let strings = extra.len() > 0
+    let keys: [u64] = t.keys
     let mask = slots.len() - 1
     for i in 0..dst.len() {
         let h = mix(tags[i])
         let at = h & mask
         while slots[at] != 0 {
-            if (slots[at] ^ h) & MARK == 0 {
-                let c = (slots[at] & 0xffff_ffff) - 1
-                if own_tags[c] == tags[i] && (!strings || (t.extra[c] == extra[i] && same_across(right, t.rows[c], left, base + i, extra[i]))) {
-                    dst[i] = c.to_u32()
-                    break
-                }
+            let c = (slots[at] & 0xffff_ffff) - 1
+            if (slots[at] ^ h) & MARK == 0 && keys[c * 4] == tags[i] {
+                dst[i] = c.to_u32()
+                break
             }
             at = (at + 1) & mask
         }
     }
 }
 
-/// [[same_long]] for rows of two columns.
-@inline(always)
-priv fn same_across(a: Option<BytesColumn>, i: u64, b: Option<BytesColumn>, j: u64, extra: u64) -> bool {
-    if extra & SIGN == 0 { return true }
-    if a is .Some(x) { if b is .Some(y) { return same_bytes(x, i, y, j, extra ^ SIGN) } }
-    true
+/// Long strings are only compared when `careful`.
+@overflow(wrap)
+priv fn look_up_strings(
+    t: KeyTable, right: BytesColumn, tags: [u64], extra: [u64], left: BytesColumn, base: u64, careful: bool, mut dst: [u32],
+) {
+    let slots: [u64] = t.slots
+    let keys: [u64] = t.keys
+    let mask = slots.len() - 1
+    for i in 0..dst.len() {
+        let h = mix(tags[i])
+        let at = h & mask
+        while slots[at] != 0 {
+            let c = (slots[at] & 0xffff_ffff) - 1
+            if (slots[at] ^ h) & MARK == 0 && keys[c * 4] == tags[i] && keys[c * 4 + 1] == extra[i]
+                && (!careful || extra[i] & SIGN == 0 || same_bytes(right.data, keys[c * 4 + 2], left.data, start_of(left, base + i), extra[i] ^ SIGN)) {
+                dst[i] = c.to_u32()
+                break
+            }
+            at = (at + 1) & mask
+        }
+    }
+}
+
+priv fn key_table(tags: Tags, bytes: Option<BytesColumn>, first_row: [u64]) -> KeyTable {
+    let own: Vec<u64> = Vec.with_capacity(first_row.len())
+    let keys: Vec<u64> = Vec.with_capacity(first_row.len() * 4)
+    for i in first_row {
+        own.push(tags.tags[i])
+        keys.push(tags.tags[i])
+        keys.push(if tags.extra.len() > 0 { tags.extra[i] } else { 0 })
+        keys.push(if bytes is .Some(c) { start_of(c, i) } else { 0 })
+        keys.push(0)
+    }
+    let cap: u64 = 64
+    while cap < first_row.len() * 2 { cap *= 2 }
+    KeyTable { slots: fresh_slots(own, cap), keys: move keys }
 }
 
 /// Number the right side's tags, then look the left side's up.
@@ -888,15 +1024,7 @@ priv fn join_tags(
             look_up_dense(table, lo, left.tags[k * CHUNK..k * CHUNK + dst.len()], mut dst)
         }
     } else if right.tags.len() > 0 {
-        let own_tags: Vec<u64> = Vec.with_capacity(count)
-        let own_extra: Vec<u64> = []
-        for i in r.first_row {
-            own_tags.push(right.tags[i])
-            if right.extra.len() > 0 { own_extra.push(right.extra[i]) }
-        }
-        let cap: u64 = 64
-        while cap < count * 2 { cap *= 2 }
-        let t = KeyTable { slots: fresh_slots(own_tags, cap), tags: move own_tags, extra: move own_extra, rows: r.first_row.clone() }
+        let t = key_table(right, right_bytes, r.first_row)
         std.tasks.par_for_chunks_mut(mut codes.slice_mut(0, n), CHUNK) { k, mut dst =>
             let from = k * CHUNK
             let to = from + dst.len()

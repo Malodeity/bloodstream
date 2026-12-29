@@ -85,7 +85,7 @@ priv enum Method {
     Ints { signed: bool },
     /// `f64` total, as bits in `a`.
     Floats,
-    /// Best score so far in `a`, and its row in `b`.
+    /// Best [[score]] so far, in `a`.
     Best { float: bool, max: bool },
     /// Row of the best string so far, in `b`.
     BestBytes { max: bool },
@@ -122,8 +122,9 @@ priv fn plan_agg(b: arrow.RecordBatch, a: Agg, no_keys: bool, mut plans: Vec<Pla
     let is_max = a.op is .Max
     if a.op is .Min | .Max {
         if !is_groupable(col) { fail .UnsupportedType { column: a.column.clone() } }
-        let method: Method = if col is .Binary(_) { .BestBytes { max: is_max } } else { .Best { float, max: is_max } }
-        return Output { total: plan_at(mut plans, Plan { column, method }), count: .None }
+        if col is .Binary(_) { return Output { total: plan_at(mut plans, Plan { column, method: .BestBytes { max: is_max } }), count: .None } }
+        let count: Option<u64> = if has_nulls || no_keys { .Some(plan_at(mut plans, tally)) } else { .None }
+        return Output { total: plan_at(mut plans, Plan { column, method: .Best { float, max: is_max } }), count }
     }
     if !signed && !unsigned && !float { fail .UnsupportedType { column: a.column.clone() } }
     let method: Method = if float || a.op is .Mean { .Floats } else { .Ints { signed } }
@@ -142,8 +143,9 @@ priv fn number_rows(b: arrow.RecordBatch, key_at: [u64], from: u64, to: u64) -> 
     if key_at.len() == 0 { return Codes { codes: Vec.filled(to - from, 0), first_row: [from] } }
     if key_at.len() == 1 {
         if b.column(key_at[0]) is .Binary(x) {
-            let t = string_tags(x, from, to)
-            return encode_run(t.tags, t.extra, [], from, .Some(bytes_column(x)), 0)
+            let c = key_bytes(x, from, to, 15)
+            let t = string_tags(x, c, from, to)
+            return encode_run(t.tags, t.extra, [], from, .Some(c), 0)
         }
         if b.column(key_at[0]).null_count() == 0 { return encode_run(tags_of(b.column(key_at[0]), from, to), [], [], from, .None, 0) }
     }
@@ -211,18 +213,19 @@ priv fn group_split(b: arrow.RecordBatch, key_at: [u64], plans: [Plan]) -> Group
     let direct = key_at.len() == 1 && (key is .Binary(_) || key.null_count() == 0)
     let packing: Option<Vec<KeyPart>> = if direct { .None } else { plan_packing(b, key_at) }
     let whole: Vec<u64> = if direct || packing is .Some(_) { [] } else { widen((encode_rows(b, key_at) ?? { fail Error.KeyMismatch }).codes) }
+    let bytes: Option<BytesColumn> = if key is .Binary(x) && direct { .Some(all_key_bytes(x)) } else { .None }
     let dealt = std.tasks.par_map_dynamic(chunks(n), 1) { k =>
         let from = k * CHUNK
         let to = chunk_end(k, n)
         if packing is .Some(parts) { deal_tags(pack(b, key_at, parts, 0, from, to), [], from) }
         else if !direct { deal_tags(whole[from..to], [], from) }
         else if key is .Binary(x) {
-            let t = string_tags(x, from, to)
+            let t = string_tags(x, bytes ?? bytes_column(x), from, to)
             deal_tags(t.tags, t.extra, from)
         } else { deal_tags(tags_of(key, from, to), [], from) }
     }
     let parts = std.tasks.par_map_dynamic(numbers(SPLIT_COUNT), 1) { s =>
-        let c = if key is .Binary(x) && direct { number_split(dealt, s, .Some(bytes_column(x))) } else { number_split(dealt, s, .None) }
+        let c = number_split(dealt, s, bytes)
         let states = total_up(b, plans, c.keys.codes, c.rows, 0, c.keys.first_row.len())
         (c.keys.first_row, states)
     }
@@ -238,7 +241,7 @@ priv fn group_split(b: arrow.RecordBatch, key_at: [u64], plans: [Plan]) -> Group
         let m = plans[i].method
         states.push(State {
             a: if m is .BestBytes { .. } { [] } else { pick(parts, seen, i, 0) },
-            b: if m is .Tally | .Floats { [] } else { pick(parts, seen, i, 1) },
+            b: if m is .Tally | .Floats | .Best { .. } { [] } else { pick(parts, seen, i, 1) },
         })
     }
     Grouped { groups: first_row.len(), first_row: move first_row, states: move states }
@@ -275,7 +278,7 @@ priv fn total_up(b: arrow.RecordBatch, plans: [Plan], ids: [u32], rows: [u64], b
     let out: Vec<State> = []
     // Plans for the same column share what's loaded here. They're usually next to each other.
     let loaded: Option<u64> = .None
-    let values = Values { ids: [], ords: [], bits: [] }
+    let values = Values { ids: [], ords: [], bits: [], wide: [] }
     for p in plans {
         if p.column == NO_ROW {
             out.push(State { a: tally(ids, groups), b: [] })
@@ -283,8 +286,27 @@ priv fn total_up(b: arrow.RecordBatch, plans: [Plan], ids: [u32], rows: [u64], b
         }
         let col = b.column(p.column)
         if loaded != .Some(p.column) {
-            values = Values { ids: spare_nulls(col, ids, rows, base, groups), ords: [], bits: [] }
+            values = Values { ids: spare_nulls(col, ids, rows, base, groups), ords: [], bits: [], wide: [] }
             loaded = .Some(p.column)
+            if summed_together(plans, p.column) {
+                values.bits = load_floats(col, rows, base, ids.len())
+                values.ords = load_ordinals(col, rows, base, ids.len())
+                let used: [u32] = if col.null_count() > 0 { values.ids } else { ids }
+                let wide = sum_up(values.bits, values.ords, used, groups + 1, col.data_type() is .Float32 | .Float64)
+                values.wide = move wide
+            }
+        }
+        if values.wide.len() > 0 {
+            let word: Option<u64> = match p.method {
+                .Tally => .Some(0),
+                .Floats => .Some(1),
+                .Best { max, .. } => .Some(if max { 3 } else { 2 }),
+                _ => .None,
+            }
+            if word is .Some(k) {
+                out.push(State { a: every_fourth(values.wide, k), b: [] })
+                continue
+            }
         }
         // Rows with a null value belong to a spare group at the end, so the loops needn't check.
         let used: [u32] = if col.null_count() > 0 { values.ids } else { ids }
@@ -300,12 +322,24 @@ priv fn total_up(b: arrow.RecordBatch, plans: [Plan], ids: [u32], rows: [u64], b
             }
             .Best { float, max } => {
                 if values.ords.len() == 0 { values.ords = load_ordinals(col, rows, base, ids.len()) }
-                out.push(best_values(values.ords, used, rows, base, groups + 1, float, max))
+                out.push(best_values(values.ords, used, groups + 1, float, max))
             }
             .BestBytes { max } => out.push(best_strings(col, used, rows, base, groups + 1, max)),
         }
     }
     out
+}
+
+/// Whether [[sum_up]] suits what's asked of a column.
+priv fn summed_together(plans: [Plan], column: u64) -> bool {
+    let sum = false
+    let best: u64 = 0
+    for p in plans {
+        if p.column != column { continue }
+        if p.method is .Floats { sum = true }
+        if p.method is .Best { .. } { best += 1 }
+    }
+    sum && best == 2
 }
 
 /// One column's part of a piece, loaded as aggregates ask for it.
@@ -315,6 +349,8 @@ priv struct Values {
     priv ords: Vec<u64>,
     /// `f64` bits.
     priv bits: Vec<u64>,
+    /// From [[sum_up]], if used.
+    priv wide: Vec<u64>,
 }
 
 priv fn spare_nulls(col: arrow.Array, ids: [u32], rows: [u64], base: u64, groups: u64) -> Vec<u32> {
@@ -399,20 +435,40 @@ priv fn sum_ints(ords: [u64], ids: [u32], groups: u64, signed: bool) -> State {
     State { a: move a, b: move b }
 }
 
-priv fn best_values(ords: [u64], ids: [u32], rows: [u64], base: u64, groups: u64, float: bool, max: bool) -> State {
+priv fn best_values(ords: [u64], ids: [u32], groups: u64, float: bool, max: bool) -> State {
     let a: Vec<u64> = Vec.filled(groups, 0)
-    let b: Vec<u64> = Vec.filled(groups, NO_ROW)
     let top: [u64] = a.slice_mut(0, groups)
-    let row: [u64] = b.slice_mut(0, groups)
     for i in 0..ids.len() {
-        let s = score(ords[i], float, max)
         let g = ids[i].to_u64()
-        if s > top[g] || row[g] == NO_ROW {
-            top[g] = s
-            row[g] = if rows.len() > 0 { rows[i] } else { base + i }
-        }
+        top[g] = higher(top[g], score(ords[i], float, max))
     }
-    State { a: move a, b: move b }
+    State { a: move a, b: [] }
+}
+
+@inline(always)
+priv fn higher(a: u64, b: u64) -> u64 { if b > a { b } else { a } }
+
+/// Count, `f64` total, and best scores for smallest and largest, four words to a group. One pass
+/// for all of them beats a pass each when many rows in a row add to the same group.
+@overflow(wrap)
+priv fn sum_up(bits: [u64], ords: [u64], ids: [u32], groups: u64, float: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(groups * 4, 0)
+    let dst: [u64] = out.slice_mut(0, groups * 4)
+    for i in 0..ids.len() {
+        let at = ids[i].to_u64() * 4
+        dst[at] += 1
+        dst[at + 1] = (std.f64.from_bits(dst[at + 1]) + std.f64.from_bits(bits[i])).to_bits()
+        dst[at + 2] = higher(dst[at + 2], score(ords[i], float, false))
+        dst[at + 3] = higher(dst[at + 3], score(ords[i], float, true))
+    }
+    out
+}
+
+/// Word `k` of every group in what [[sum_up]] returns.
+priv fn every_fourth(wide: [u64], k: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(wide.len() / 4, 0)
+    for g in 0..out.len() { out[g] = wide[g * 4 + k] }
+    out
 }
 
 /// Most strings lose on their first 8 bytes, so those are kept at hand for the best so far.
@@ -420,13 +476,13 @@ priv fn best_strings(col: arrow.Array, ids: [u32], rows: [u64], base: u64, group
     let best: Vec<u64> = Vec.filled(groups, NO_ROW)
     let heads: Vec<u64> = Vec.filled(groups, 0)
     if col is .Binary(x) {
-        let c = bytes_column(x)
+        let c = if rows.len() == 0 { key_bytes(x, base, base + ids.len(), 8) } else { bytes_column(x) }
         for i in 0..ids.len() {
             let g = ids[i].to_u64()
             // The spare group is only there for nulls.
             if g == groups - 1 { continue }
             let r = if rows.len() > 0 { rows[i] } else { base + i }
-            let h = head_of(bytes_of(c, r), 0)
+            let h = head_of(c, r, c.skip)
             if best[g] != NO_ROW && h != heads[g] && (h > heads[g]) != max { continue }
             if beats(c, r, best[g], max) {
                 best[g] = r
@@ -440,7 +496,7 @@ priv fn best_strings(col: arrow.Array, ids: [u32], rows: [u64], base: u64, group
 priv fn empty_state(p: Plan, groups: u64) -> State {
     State {
         a: Vec.filled(groups, 0),
-        b: Vec.filled(groups, if p.method is .Best { .. } | .BestBytes { .. } { NO_ROW } else { 0 }),
+        b: Vec.filled(groups, if p.method is .BestBytes { .. } { NO_ROW } else { 0 }),
     }
 }
 
@@ -454,16 +510,7 @@ priv fn merge(b: arrow.RecordBatch, p: Plan, mut t: State, part: State, map: [u3
         .Tally => { for g in 0..map.len() { a[map[g].to_u64()] += part.a[g] } }
         .Floats => { for g in 0..map.len() { add_float(mut a, map[g].to_u64(), std.f64.from_bits(part.a[g])) } }
         .Ints { .. } => { for g in 0..map.len() { add_wide(mut a, mut more, map[g].to_u64(), part.a[g], part.b[g]) } }
-        .Best { .. } => {
-            for g in 0..map.len() {
-                let to = map[g].to_u64()
-                if part.b[g] == NO_ROW { continue }
-                if more[to] == NO_ROW || part.a[g] > a[to] {
-                    a[to] = part.a[g]
-                    more[to] = part.b[g]
-                }
-            }
-        }
+        .Best { .. } => { for g in 0..map.len() { a[map[g].to_u64()] = higher(a[map[g].to_u64()], part.a[g]) } }
         .BestBytes { max } => {
             if b.column(p.column) is .Binary(x) {
                 for g in 0..map.len() {
@@ -481,7 +528,17 @@ priv fn finish(b: arrow.RecordBatch, op: AggOp, p: Plan, states: [State], o: Out
     let counts: [u64] = if o.count is .Some(c) { states[c].a } else { [] }
     match p.method {
         .Tally => column_of(.Int64, s.a, [])?,
-        .Best { .. } | .BestBytes { .. } => gather(b.column(p.column), s.b, true)?,
+        .BestBytes { .. } => gather(b.column(p.column), s.b, true)?,
+        .Best { float, max } => {
+            let col = b.column(p.column)
+            let bits: Vec<u64> = Vec.filled(s.a.len(), 0)
+            let dt = col.data_type()
+            std.tasks.par_for_chunks_mut(mut bits.slice_mut(0, s.a.len()), CHUNK) { k, mut dst =>
+                for i in 0..dst.len() { dst[i] = value_bits(dt, unscore(s.a[k * CHUNK + i], float, max)) }
+            }
+            if col is .Boolean(_) { return bool_column(bits, counts)? }
+            column_of(dt.clone(), bits, counts)?
+        }
         .Floats => {
             if op is .Sum { return column_of(.Float64, s.a, counts)? }
             let means: Vec<u64> = Vec.filled(s.a.len(), 0)
@@ -500,27 +557,44 @@ priv fn finish(b: arrow.RecordBatch, op: AggOp, p: Plan, states: [State], o: Out
     }
 }
 
-/// A column of 64-bit values, null where `counts` is zero. Empty `counts` means no nulls.
+/// A column of numbers, given as the low bits of `values`, null where `counts` is zero. Empty
+/// `counts` means no nulls.
 priv fn column_of(move dt: arrow.DataType, values: [u64], counts: [u64]) -> arrow.Array needs { std.tasks.Tasks } fails { arrow.Error } {
     let n = values.len()
-    let out: Vec<u8> = Vec.filled(n * 8, 0)
-    std.tasks.par_for_chunks_mut(mut out.slice_mut(0, n * 8), CHUNK * 8) { k, mut dst =>
+    let w = dt.primitive_byte_width() ?? 8
+    let out: Vec<u8> = Vec.filled(n * w, 0)
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(0, n * w), CHUNK * w) { k, mut dst =>
         let src: [u64] = values[k * CHUNK..chunk_end(k, n)]
-        for i in 0..src.len() { std.bytes.store_u64_le_slice(mut dst, i * 8, src[i]) }
+        if w == 8 { for i in 0..src.len() { std.bytes.store_u64_le_slice(mut dst, i * 8, src[i]) } }
+        else { for i in 0..src.len() { for j in 0..w { dst[i * w + j] = ((src[i] >> (j * 8)) & 255).to_u8() } } }
     }
+    arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move dt, buffer_of(move out), nulls_of(counts, n), 0, n)?)
+}
+
+priv fn bool_column(values: [u64], counts: [u64]) -> arrow.Array fails { arrow.Error } {
+    let bits = arrow.BitmapBuilder.new()
+    for v in values { bits.append(v == 1) }
+    arrow.Array.Boolean(arrow.BooleanArray.from_parts(bits.finish_buffer(), nulls_of(counts, values.len()), 0, values.len())?)
+}
+
+priv fn nulls_of(counts: [u64], n: u64) -> arrow.NullBuffer {
     let has_nulls = for c in counts { if c == 0 { break true } } else { false }
-    let nulls = if has_nulls {
-        let nb = arrow.NullBuilder.new()
-        for c in counts { if c > 0 { nb.append_valid() } else { nb.append_null() } }
-        nb.finish()
-    } else { arrow.NullBuffer.none(n) }
-    arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move dt, buffer_of(move out), move nulls, 0, n)?)
+    if !has_nulls { return arrow.NullBuffer.none(n) }
+    let nb = arrow.NullBuilder.new()
+    for c in counts { if c > 0 { nb.append_valid() } else { nb.append_null() } }
+    nb.finish()
 }
 
 /// Larger is better, and NaN is worst, so it only wins unopposed.
 @inline(always)
 priv fn score(ord: u64, float: bool, want_max: bool) -> u64 {
     if float && ord == NAN_ORDINAL { 0 } else if want_max { ord } else { ord ^ std.u64.MAX }
+}
+
+/// The ordinal behind a [[score]].
+@inline(always)
+priv fn unscore(s: u64, float: bool, want_max: bool) -> u64 {
+    if want_max { if float && s == 0 { NAN_ORDINAL } else { s } } else { s ^ std.u64.MAX }
 }
 
 priv fn beats(col: BytesColumn, row: u64, best: u64, want_max: bool) -> bool {

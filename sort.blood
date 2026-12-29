@@ -55,7 +55,7 @@ priv fn rank_strings(col: BytesColumn, rows: [u64]) -> Vec<u64> needs { std.task
     let skip = shared_prefix(col, rows)
     let heads: Vec<u64> = Vec.filled(n, 0)
     std.tasks.par_for_chunks_mut(mut heads.slice_mut(0, n), CHUNK) { k, mut dst =>
-        for i in 0..dst.len() { dst[i] = head_of(bytes_of(col, rows[k * CHUNK + i]), skip) }
+        for i in 0..dst.len() { dst[i] = head_of(col, rows[k * CHUNK + i], skip) }
     }
     let order = sort_rows(heads, numbers(n))
     let from: u64 = 0
@@ -73,12 +73,20 @@ priv fn rank_strings(col: BytesColumn, rows: [u64]) -> Vec<u64> needs { std.task
     rank
 }
 
-/// The 8 bytes after the first `skip`, as a number that sorts the way they do. Missing bytes are zero.
+/// The 8 bytes of string `i` after the first `skip`, as a number that sorts the way they do. Missing
+/// bytes are zero.
 @inline(always)
-priv fn head_of(s: [u8], skip: u64) -> u64 {
-    if skip + 8 <= s.len() { return std.bytes.load_u64_be(s, skip) }
+@overflow(wrap)
+priv fn head_of(c: BytesColumn, i: u64, skip: u64) -> u64 {
+    let (start, to) = bounds_of(c, i)
+    let from = start + skip
+    if from >= to { return 0 }
+    if from + 8 <= c.data.len() {
+        let word = std.bytes.load_u64_be(c.data, from)
+        return if to - from >= 8 { word } else { word & (std.u64.MAX << (64 - (to - from) * 8)) }
+    }
     let out: u64 = 0
-    for i in skip..skip + 8 { out = (out << 8) | if i < s.len() { s[i].to_u64() } else { 0 } }
+    for k in 0..8 { out = (out << 8) | if from + k < to { c.data[from + k].to_u64() } else { 0 } }
     out
 }
 
