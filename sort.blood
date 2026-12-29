@@ -11,12 +11,20 @@ pub struct SortKey {
 
 /// The row order that sorts `b` by `keys`, most significant first. Equal rows keep their order.
 /// NaN sorts above every other number.
-pub fn sort_indices(b: arrow.RecordBatch, keys: [SortKey]) -> Vec<u64> fails { Error } {
-    let cols: Vec<KeyColumn> = []
-    for k in keys { cols.push(key_column(b.column(column_index(b, k.column)?), k.column)?) }
-    let rows: Vec<u64> = Vec.with_capacity(b.num_rows())
-    for i in 0..b.num_rows() { rows.push(i) }
-    rows.sort_by { i, j => compare_rows(cols, keys, i, j) }
+pub fn sort_indices(b: arrow.RecordBatch, keys: [SortKey]) -> Vec<u64> fails { Error, arrow.Error } {
+    let n = b.num_rows()
+    if n >= NO_CODE.to_u64() { fail arrow.Error.SizeLimit }
+    let rows: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n { rows[i] = i }
+    // Sorting is stable, so apply the least significant key first.
+    for k in 0..keys.len() {
+        let at = keys.len() - 1 - k
+        let a = b.column(column_index(b, keys[at].column)?)
+        let ords = sort_ordinals(a, keys[at].column)?
+        if keys[at].descending { for i in 0..n { ords[i] = ords[i] ^ std.u64.MAX } }
+        radix_sort(ords, mut rows)
+        if a.null_count() > 0 { rows = nulls_to_end(a, rows, keys[at].nulls_first) }
+    }
     rows
 }
 
@@ -25,21 +33,76 @@ pub fn sort_batch(b: arrow.RecordBatch, keys: [SortKey]) -> arrow.RecordBatch fa
     take_batch(b, sort_indices(b, keys)?)?
 }
 
-priv fn compare_rows(cols: [KeyColumn], keys: [SortKey], i: u64, j: u64) -> Ordering {
-    for c in 0..cols.len() {
-        let vi = cols[c].nulls.is_valid(i)
-        let vj = cols[c].nulls.is_valid(j)
-        if vi && vj {
-            let o = key_cmp(cols[c], i, j)
-            if o is .Equal { continue }
-            return if keys[c].descending { reversed(o) } else { o }
-        }
-        if vi == vj { continue }
-        return if vi == keys[c].nulls_first { .Greater } else { .Less }
+/// Ordinals for numbers. For strings and binary, each distinct value's rank.
+priv fn sort_ordinals(a: arrow.Array, name: str) -> Vec<u64> fails { Error } {
+    if a is .Binary(x) {
+        let (c, _) = encode_bytes(x)
+        let col = bytes_column(x)
+        let count = c.first_row.len()
+        let order: Vec<u64> = Vec.with_capacity(count)
+        for i in 0..count { order.push(i) }
+        order.sort_by { i, j => std.bytes.cmp(bytes_of(col, c.first_row[i]), bytes_of(col, c.first_row[j])) }
+        let rank: Vec<u64> = Vec.filled(count, 0)
+        for i in 0..count { rank[order[i]] = i }
+        let out: Vec<u64> = Vec.filled(x.len(), 0)
+        for i in 0..x.len() { if c.codes[i] != NO_CODE { out[i] = rank[c.codes[i].to_u64()] } }
+        return out
     }
-    .Equal
+    ordinals(a) ?? { fail .UnsupportedType { column: name.clone() } }
 }
 
-priv fn reversed(o: Ordering) -> Ordering {
-    match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+priv fn nulls_to_end(a: arrow.Array, rows: [u64], first: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(rows.len())
+    for r in rows { if a.is_valid(r) != first { out.push(r) } }
+    for r in rows { if a.is_valid(r) == first { out.push(r) } }
+    out
+}
+
+priv const DIGIT_BITS: u64 = 11
+priv const DIGITS: u64 = 6
+priv const BUCKETS: u64 = 1 << DIGIT_BITS
+
+/// Stably reorder `rows` so `ords[row]` ascends, one 11-bit digit at a time from the lowest.
+/// Digits that are the same in every row are skipped.
+@overflow(wrap)
+priv fn radix_sort(ords: [u64], mut rows: Vec<u64>) {
+    let n = rows.len()
+    if n < 2 { return }
+    let keys: Vec<u64> = Vec.filled(n, 0)
+    let counts: Vec<u64> = Vec.filled(BUCKETS * DIGITS, 0)
+    let ks: [u64] = keys.slice_mut(0, n)
+    let cs: [u64] = counts.slice_mut(0, BUCKETS * DIGITS)
+    for i in 0..n {
+        let k = ords[rows[i]]
+        ks[i] = k
+        for d in 0..DIGITS { cs[d * BUCKETS + ((k >> (d * DIGIT_BITS)) & (BUCKETS - 1))] += 1 }
+    }
+    let keys2: Vec<u64> = Vec.filled(n, 0)
+    let rows2: Vec<u64> = Vec.filled(n, 0)
+    for d in 0..DIGITS {
+        let shift = d * DIGIT_BITS
+        let base = d * BUCKETS
+        if counts[base + ((keys[0] >> shift) & (BUCKETS - 1))] == n { continue }
+        let sum: u64 = 0
+        for j in 0..BUCKETS {
+            let c = counts[base + j]
+            counts[base + j] = sum
+            sum += c
+        }
+        scatter(keys, rows, shift, mut counts.slice_mut(base, base + BUCKETS), mut keys2.slice_mut(0, n), mut rows2.slice_mut(0, n))
+        std.mem.swap(mut keys, mut keys2)
+        std.mem.swap(mut rows, mut rows2)
+    }
+}
+
+@overflow(wrap)
+priv fn scatter(keys: [u64], rows: [u64], shift: u64, mut at: [u64], mut keys_out: [u64], mut rows_out: [u64]) {
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let d = (k >> shift) & (BUCKETS - 1)
+        let to = at[d]
+        at[d] = to + 1
+        keys_out[to] = k
+        rows_out[to] = rows[i]
+    }
 }

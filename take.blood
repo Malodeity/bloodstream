@@ -22,12 +22,8 @@ pub fn take_batch(b: arrow.RecordBatch, rows: [u64]) -> arrow.RecordBatch fails 
 
 /// Copy rows that are in range or `NO_ROW`.
 priv fn gather(a: arrow.Array, rows: [u64]) -> arrow.Array fails { Error, arrow.Error } {
-    let nulls = arrow.NullBuilder.new()
-    for r in rows {
-        if r != NO_ROW && a.is_valid(r) { nulls.append_valid() } else { nulls.append_null() }
-    }
-    let nulls = nulls.finish()
     let n = rows.len()
+    let nulls = gather_nulls(a, rows)
     match a {
         .Boolean(x) => {
             let bits = arrow.BitmapBuilder.with_capacity(n)
@@ -35,38 +31,89 @@ priv fn gather(a: arrow.Array, rows: [u64]) -> arrow.Array fails { Error, arrow.
             arrow.Array.Boolean(arrow.BooleanArray.from_parts(bits.finish_buffer(), move nulls, 0, n)?)
         }
         .Primitive(x) => {
-            let width = x.byte_width()
-            let src = x.raw_values()
-            let out: Vec<u8> = Vec.filled(n * width, 0)
-            let dst: [u8] = out.slice_mut(0, n * width)
-            for i in 0..n {
-                let r = rows[i]
-                if r == NO_ROW { continue }
-                if width == 8 {
-                    std.bytes.store_u64_le_slice(mut dst, i * 8, std.bytes.load_u64_le(src, r * 8))
-                } else if width == 4 {
-                    std.bytes.store_u32_le_slice(mut dst, i * 4, std.bytes.load_u32_le(src, r * 4))
-                } else {
-                    for k in 0..width { dst[i * width + k] = src[r * width + k] }
-                }
-            }
+            let out = gather_fixed(x.raw_values(), x.byte_width(), rows)
             arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(
                 x.data_type().to_owned(), buffer_of(move out), move nulls, 0, n,
             )?)
         }
         .Binary(x) => {
-            let data: Vec<u8> = []
+            let col = bytes_column(x)
             let offsets = BinaryOffsets.new(x.is_large(), n)
+            // Nulls may cover bytes, so they are written as empty.
+            let skip_nulls = x.null_count() > 0
+            let total: u64 = 0
             for r in rows {
-                if r != NO_ROW && x.is_valid(r) { data.push_bytes(x.bytes_at(r)) }
-                offsets.push(data.len())?
+                if r != NO_ROW && !(skip_nulls && !x.is_valid(r)) {
+                    let (from, to) = bounds_of(col, r)
+                    total += to - from
+                }
+                offsets.push(total)?
             }
+            let data = gather_bytes(x, col, rows, total, skip_nulls)
             arrow.Array.Binary(arrow.BinaryArray.from_parts(
                 binary_kind(x), buffer_of(move offsets.bytes), buffer_of(move data), move nulls, 0, n,
             )?)
         }
         _ => fail Error.UnsupportedType { column: "" },
     }
+}
+
+priv fn gather_nulls(a: arrow.Array, rows: [u64]) -> arrow.NullBuffer {
+    if a.null_count() == 0 {
+        let missing = for r in rows { if r == NO_ROW { break true } } else { false }
+        if !missing { return arrow.NullBuffer.none(rows.len()) }
+    }
+    let nulls = arrow.NullBuilder.new()
+    for r in rows {
+        if r != NO_ROW && a.is_valid(r) { nulls.append_valid() } else { nulls.append_null() }
+    }
+    nulls.finish()
+}
+
+@overflow(wrap)
+priv fn gather_fixed(src: [u8], width: u64, rows: [u64]) -> Vec<u8> {
+    let n = rows.len()
+    let out: Vec<u8> = Vec.filled(n * width, 0)
+    let dst: [u8] = out.slice_mut(0, n * width)
+    if width == 8 {
+        for i in 0..n {
+            let r = rows[i]
+            if r != NO_ROW { std.bytes.store_u64_le_slice(mut dst, i * 8, std.bytes.load_u64_le(src, r * 8)) }
+        }
+    } else if width == 4 {
+        for i in 0..n {
+            let r = rows[i]
+            if r != NO_ROW { std.bytes.store_u32_le_slice(mut dst, i * 4, std.bytes.load_u32_le(src, r * 4)) }
+        }
+    } else {
+        for i in 0..n {
+            let r = rows[i]
+            if r == NO_ROW { continue }
+            for k in 0..width { dst[i * width + k] = src[r * width + k] }
+        }
+    }
+    out
+}
+
+/// Copy the bytes of `rows` end to end. Short values are copied as whole words where there is room.
+@overflow(wrap)
+priv fn gather_bytes(x: arrow.BinaryArray, col: BytesColumn, rows: [u64], total: u64, skip_nulls: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(total, 0)
+    let dst: [u8] = out.slice_mut(0, total)
+    let at: u64 = 0
+    for r in rows {
+        if r == NO_ROW || (skip_nulls && !x.is_valid(r)) { continue }
+        let (from, to) = bounds_of(col, r)
+        let len = to - from
+        if len <= 16 && from + 16 <= col.data.len() && at + 16 <= total {
+            std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(col.data, from))
+            std.bytes.store_u64_le_slice(mut dst, at + 8, std.bytes.load_u64_le(col.data, from + 8))
+        } else {
+            for k in 0..len { dst[at + k] = col.data[from + k] }
+        }
+        at += len
+    }
+    out
 }
 
 /// Join batches with the same columns into one.

@@ -1,195 +1,404 @@
-/// Key columns shared by sort, group-by and join, and the hash table over them.
+/// Turns key columns into numbers that sort, group and join can work on directly.
 namespace marrow
 
 priv const SIGN: u64 = 0x8000_0000_0000_0000
 priv const NAN_ORDINAL: u64 = std.u64.MAX
+/// A code for "no such key": a null key in a join, or a left key the right side lacks.
+priv const NO_CODE: u32 = std.u32.MAX
+/// Key ranges up to this size use a plain lookup table instead of hashing.
+priv const DENSE_LIMIT: u64 = 1 << 20
 
-/// A column prepared for comparing and hashing rows.
-///
-/// Numbers, booleans, dates and times become `u64` ordinals that sort and compare equal exactly
-/// as the values do: `-0.0` equals `0.0`, and every NaN is equal and sorts last. Strings and
-/// binary compare byte by byte. Owns its data, because a view can't leave a matched enum payload.
-priv struct KeyColumn {
-    priv ords: Vec<u64>,
-    /// For strings and binary: value `i` is `data[ends[i]..ends[i + 1]]`. Empty otherwise.
-    priv ends: Vec<u64>,
-    priv data: Vec<u8>,
-    priv nulls: arrow.NullBuffer,
-    priv is_float: bool = false,
-}
-
-priv fn key_column(a: arrow.Array, name: str) -> KeyColumn fails { Error } {
+/// `u64` ordinals that sort and compare equal exactly as the values do. `-0.0` equals `0.0`, and
+/// every NaN is equal and sorts last. `None` for types without a 64-bit form.
+priv fn ordinals(a: arrow.Array) -> Option<Vec<u64>> {
     match a {
         .Boolean(x) => {
-            let ords: Vec<u64> = Vec.with_capacity(x.len())
-            for i in 0..x.len() { ords.push(if x.value(i) { 1 } else { 0 }) }
-            KeyColumn { ords: move ords, ends: [], data: [], nulls: x.nulls_view().to_owned() }
+            let out: Vec<u64> = Vec.with_capacity(x.len())
+            for i in 0..x.len() { out.push(if x.value(i) { 1 } else { 0 }) }
+            .Some(move out)
         }
-        .Primitive(x) => {
-            let .Some(ords) = ordinals(x) else {
-                fail .UnsupportedType { column: name.clone() }
-            }
-            KeyColumn {
-                ords: move ords,
-                ends: [],
-                data: [],
-                nulls: x.nulls_view().to_owned(),
-                is_float: x.data_type() is .Float32 | .Float64,
-            }
-        }
-        .Binary(x) => {
-            let ends: Vec<u64> = Vec.with_capacity(x.len() + 1)
-            let data: Vec<u8> = []
-            ends.push(0)
-            for i in 0..x.len() {
-                if x.is_valid(i) { data.push_bytes(x.bytes_at(i)) }
-                ends.push(data.len())
-            }
-            KeyColumn { ords: [], ends: move ends, data: move data, nulls: x.nulls_view().to_owned() }
-        }
-        _ => fail .UnsupportedType { column: name.clone() },
+        .Primitive(x) => primitive_ordinals(x),
+        _ => .None,
     }
 }
 
-/// `None` for 128-bit decimals.
-priv fn ordinals(a: arrow.PrimitiveArray) -> Option<Vec<u64>> {
+@overflow(wrap)
+priv fn primitive_ordinals(a: arrow.PrimitiveArray) -> Option<Vec<u64>> {
     let n = a.len()
     let src = a.raw_values()
     let width = a.byte_width()
     if width > 8 { return .None }
-    let out: Vec<u64> = Vec.with_capacity(n)
+    let out: Vec<u64> = Vec.filled(n, 0)
+    let dst: [u64] = out.slice_mut(0, n)
     let dt = a.data_type()
     if dt is .Float64 {
-        for i in 0..n { out.push(float_ordinal(std.f64.from_bits(std.bytes.load_u64_le(src, i * 8)))) }
+        for i in 0..n { dst[i] = float_ordinal(std.bytes.load_u64_le(src, i * 8)) }
     } else if dt is .Float32 {
-        for i in 0..n { out.push(float_ordinal(std.f32.from_bits(std.bytes.load_u32_le(src, i * 4)).to_f64())) }
+        for i in 0..n {
+            dst[i] = float_ordinal(std.f32.from_bits(std.bytes.load_u32_le(src, i * 4)).to_f64().to_bits())
+        }
     } else if dt is .UInt8 {
-        for i in 0..n { out.push(src[i].to_u64()) }
+        for i in 0..n { dst[i] = src[i].to_u64() }
     } else if dt is .UInt16 {
-        for i in 0..n { out.push(std.bytes.load_u16_le(src, i * 2).to_u64()) }
+        for i in 0..n { dst[i] = std.bytes.load_u16_le(src, i * 2).to_u64() }
     } else if dt is .UInt32 {
-        for i in 0..n { out.push(std.bytes.load_u32_le(src, i * 4).to_u64()) }
+        for i in 0..n { dst[i] = std.bytes.load_u32_le(src, i * 4).to_u64() }
     } else if dt is .UInt64 {
-        for i in 0..n { out.push(std.bytes.load_u64_le(src, i * 8)) }
+        for i in 0..n { dst[i] = std.bytes.load_u64_le(src, i * 8) }
     } else if width == 1 {
-        for i in 0..n { out.push(signed_ordinal(src[i].to_i8().to_i64())) }
+        for i in 0..n { dst[i] = src[i].to_i8().to_i64().to_u64() ^ SIGN }
     } else if width == 2 {
-        for i in 0..n { out.push(signed_ordinal(std.bytes.load_u16_le(src, i * 2).to_i16().to_i64())) }
+        for i in 0..n { dst[i] = std.bytes.load_u16_le(src, i * 2).to_i16().to_i64().to_u64() ^ SIGN }
     } else if width == 4 {
-        for i in 0..n { out.push(signed_ordinal(std.bytes.load_i32_le(src, i * 4).to_i64())) }
+        for i in 0..n { dst[i] = std.bytes.load_i32_le(src, i * 4).to_i64().to_u64() ^ SIGN }
     } else {
-        for i in 0..n { out.push(signed_ordinal(std.bytes.load_i64_le(src, i * 8))) }
+        for i in 0..n { dst[i] = std.bytes.load_u64_le(src, i * 8) ^ SIGN }
     }
     .Some(move out)
 }
 
+/// Map `f64` bits so unsigned order is numeric order.
 @inline(always)
-priv fn signed_ordinal(v: i64) -> u64 { v.to_u64() ^ SIGN }
-
-@inline(always)
-priv fn float_ordinal(v: f64) -> u64 {
-    if std.f64.is_nan(v) { return NAN_ORDINAL }
-    if v == 0.0 { return SIGN }
-    let bits = v.to_bits()
+priv fn float_ordinal(bits: u64) -> u64 {
+    let magnitude = bits & (SIGN - 1)
+    if magnitude > 0x7ff0_0000_0000_0000 { return NAN_ORDINAL }
+    if magnitude == 0 { return SIGN }
     if bits & SIGN != 0 { bits ^ std.u64.MAX } else { bits | SIGN }
 }
 
-@inline(always)
-priv fn is_bytes(k: KeyColumn) -> bool { k.ends.len() > 0 }
-
-@inline(always)
-priv fn bytes_of(k: KeyColumn, i: u64) -> [u8] from { k } { k.data[k.ends[i]..k.ends[i + 1]] }
-
-/// Order two non-null values.
-@inline(always)
-priv fn key_cmp(k: KeyColumn, i: u64, j: u64) -> Ordering {
-    if is_bytes(k) { return std.bytes.cmp(bytes_of(k, i), bytes_of(k, j)) }
-    let a = k.ords[i]
-    let b = k.ords[j]
-    if a < b { .Less } else if a > b { .Greater } else { .Equal }
-}
-
-/// Whether row `i` of `a` equals row `j` of `b`, with null equal to null.
-priv fn rows_equal(a: [KeyColumn], i: u64, b: [KeyColumn], j: u64) -> bool {
-    for c in 0..a.len() {
-        let valid = a[c].nulls.is_valid(i)
-        if valid != b[c].nulls.is_valid(j) { return false }
-        if !valid { continue }
-        let same = if is_bytes(a[c]) { bytes_of(a[c], i).eq(bytes_of(b[c], j)) }
-        else { a[c].ords[i] == b[c].ords[j] }
-        if !same { return false }
-    }
-    true
-}
-
-// ponytail: fixed seed, so crafted keys can force collisions. Seed it per call if inputs are hostile.
-@overflow(wrap)
-priv fn hash_row(keys: [KeyColumn], i: u64) -> u64 {
-    let h: u64 = 0x9e37_79b9_7f4a_7c15
-    for c in 0..keys.len() {
-        let x: u64 = if !keys[c].nulls.is_valid(i) {
-            0x5bd1_e995_7b7d_159d
-        } else if is_bytes(keys[c]) {
-            std.hash.wyhash(bytes_of(keys[c], i), 0)
-        } else {
-            keys[c].ords[i]
-        }
-        h = (h ^ x) * 0xff51_afd7_ed55_8ccd
-        h = h ^ (h >> 32)
-    }
-    h
-}
-
-priv fn has_null(keys: [KeyColumn], i: u64) -> bool {
-    for c in 0..keys.len() {
-        if !keys[c].nulls.is_valid(i) { return true }
-    }
-    false
-}
-
-/// Open-addressing table that numbers distinct keys in the order they first appear.
-priv struct GroupTable {
-    /// Group number plus one, or zero when free. The length is a power of two.
-    priv slots: Vec<u64>,
-    priv hashes: Vec<u64>,
-    /// The first row seen for each group, which stands for its key.
+/// One small number per row, equal exactly when the keys are. Codes count up from zero in the
+/// order keys first appear.
+priv struct Codes {
+    priv codes: Vec<u32>,
+    /// The first row with each code.
     priv first_row: Vec<u64>,
 }
 
-priv fn new_table() -> GroupTable {
-    GroupTable { slots: Vec.filled(64, 0), hashes: [], first_row: [] }
+/// Open-addressing table from a `u64` tag to a code. Each slot is a `(tag, code + 1)` pair in
+/// neighbouring words, and zero in the second word marks it free.
+priv struct TagTable {
+    priv slots: Vec<u64>,
+    priv len: u64,
 }
 
-/// The group whose key equals row `row` of `probe`, where `own` holds the table's keys.
-priv fn find_group(t: GroupTable, own: [KeyColumn], probe: [KeyColumn], row: u64, h: u64) -> Option<u64> {
-    let mask = t.slots.len() - 1
-    let at = h & mask
-    while t.slots[at] != 0 {
-        let g = t.slots[at] - 1
-        if t.hashes[g] == h && rows_equal(own, t.first_row[g], probe, row) { return .Some(g) }
+priv fn new_table(expected: u64) -> TagTable {
+    let cap: u64 = 64
+    while cap < expected * 2 { cap *= 2 }
+    TagTable { slots: Vec.filled(cap * 2, 0), len: 0 }
+}
+
+// ponytail: fixed constants, so crafted keys can force collisions. Seed per call if inputs are hostile.
+@inline(always)
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let h = (x ^ (x >> 32)) * 0x9e37_79b9_7f4a_7c15
+    h ^ (h >> 29)
+}
+
+/// Double the table once it is half full.
+@overflow(wrap)
+priv fn grow_table(mut t: TagTable) {
+    let cap = t.slots.len()
+    let bigger: Vec<u64> = Vec.filled(cap * 2, 0)
+    let mask = cap - 1
+    let dst: [u64] = bigger.slice_mut(0, cap * 2)
+    for s in 0..cap / 2 {
+        if t.slots[s * 2 + 1] == 0 { continue }
+        let at = mix(t.slots[s * 2]) & mask
+        while dst[at * 2 + 1] != 0 { at = (at + 1) & mask }
+        dst[at * 2] = t.slots[s * 2]
+        dst[at * 2 + 1] = t.slots[s * 2 + 1]
+    }
+    t.slots = move bigger
+}
+
+/// Number each distinct tag. Tags must equal exactly when the keys do.
+@overflow(wrap)
+priv fn encode_tags(tags: [u64]) -> Codes {
+    let n = tags.len()
+    let codes: Vec<u32> = Vec.filled(n, 0)
+    let out: [u32] = codes.slice_mut(0, n)
+    let first_row: Vec<u64> = []
+    let (lo, span) = tag_range(tags)
+    if span < DENSE_LIMIT && span < n * 4 + 1024 {
+        let seen: Vec<u32> = Vec.filled(span + 1, NO_CODE)
+        let table: [u32] = seen.slice_mut(0, span + 1)
+        for i in 0..n {
+            let at = tags[i] - lo
+            let c = table[at]
+            if c == NO_CODE {
+                c = first_row.len().to_u32()
+                table[at] = c
+                first_row.push(i)
+            }
+            out[i] = c
+        }
+        return Codes { codes: move codes, first_row: move first_row }
+    }
+    let t = new_table(0)
+    for i in 0..n {
+        let tag = tags[i]
+        let mask = t.slots.len() / 2 - 1
+        let at = mix(tag) & mask
+        loop {
+            let v = t.slots[at * 2 + 1]
+            if v == 0 {
+                t.len += 1
+                t.slots[at * 2] = tag
+                t.slots[at * 2 + 1] = t.len
+                out[i] = (t.len - 1).to_u32()
+                first_row.push(i)
+                if t.len * 4 > t.slots.len() { grow_table(mut t) }
+                break
+            }
+            if t.slots[at * 2] == tag {
+                out[i] = (v - 1).to_u32()
+                break
+            }
+            at = (at + 1) & mask
+        }
+    }
+    Codes { codes: move codes, first_row: move first_row }
+}
+
+/// The smallest tag, and the distance from it to the largest.
+@overflow(wrap)
+priv fn tag_range(tags: [u64]) -> (u64, u64) {
+    let lo: u64 = std.u64.MAX
+    let hi: u64 = 0
+    for i in 0..tags.len() {
+        let t = tags[i]
+        if t < lo { lo = t }
+        if t > hi { hi = t }
+    }
+    if tags.len() == 0 { (0, 0) } else { (lo, hi - lo) }
+}
+
+/// Borrowed string or binary column with its offsets resolved.
+priv struct BytesColumn {
+    priv offsets: [u8],
+    priv data: [u8],
+    priv base: u64,
+    priv large: bool,
+}
+
+priv fn bytes_column(a: arrow.BinaryArray) -> BytesColumn from { a } {
+    BytesColumn { offsets: a.offsets_bytes(), data: a.data_bytes(), base: a.offset(), large: a.is_large() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bounds_of(c: BytesColumn, i: u64) -> (u64, u64) {
+    let k = c.base + i
+    if c.large {
+        (std.bytes.load_u64_le(c.offsets, k * 8), std.bytes.load_u64_le(c.offsets, k * 8 + 8))
+    } else {
+        (std.bytes.load_u32_le(c.offsets, k * 4).to_u64(), std.bytes.load_u32_le(c.offsets, k * 4 + 4).to_u64())
+    }
+}
+
+@inline(always)
+priv fn bytes_of(c: BytesColumn, i: u64) -> [u8] from { c } {
+    let (from, to) = bounds_of(c, i)
+    c.data[from..to]
+}
+
+/// A tag for a value: the bytes themselves plus the length when short, else a hash with the top
+/// bit set. Only tags with the top bit set need the bytes compared.
+@inline(always)
+@overflow(wrap)
+priv fn bytes_tag(c: BytesColumn, i: u64) -> u64 {
+    let (from, to) = bounds_of(c, i)
+    let len = to - from
+    if len > 7 { return std.hash.wyhash(c.data[from..to], 0) | SIGN }
+    let word: u64 = 0
+    if from + 8 <= c.data.len() {
+        word = std.bytes.load_u64_le(c.data, from) & ((1u64 << (len * 8)) - 1)
+    } else {
+        for k in 0..len { word |= c.data[from + k].to_u64() << (k * 8) }
+    }
+    word | (len << 56)
+}
+
+/// Find `tag` in `t`, comparing bytes for hashed tags. Returns `(slot, code + 1)`, or zero for the
+/// second part when absent. `own` and `rows` locate the bytes behind each code.
+@inline(always)
+@overflow(wrap)
+priv fn probe_bytes(t: TagTable, tag: u64, own: BytesColumn, rows: [u64], c: BytesColumn, i: u64) -> (u64, u64) {
+    let mask = t.slots.len() / 2 - 1
+    let at = mix(tag) & mask
+    loop {
+        let v = t.slots[at * 2 + 1]
+        if v == 0 { return (at, 0) }
+        if t.slots[at * 2] == tag && (tag & SIGN == 0 || bytes_of(own, rows[v - 1]).eq(bytes_of(c, i))) {
+            return (at, v)
+        }
         at = (at + 1) & mask
     }
-    .None
 }
 
-/// The group of row `row`, added if new.
-priv fn insert_group(mut t: GroupTable, keys: [KeyColumn], row: u64) -> u64 {
-    let h = hash_row(keys, row)
-    if find_group(t, keys, keys, row, h) is .Some(g) { return g }
-    let g = t.first_row.len()
-    t.first_row.push(row)
-    t.hashes.push(h)
-    if (g + 1) * 2 > t.slots.len() {
-        t.slots = Vec.filled(t.slots.len() * 2, 0)
-        for k in 0..g { place_group(mut t, k) }
+/// Number each distinct value. Null rows get `NO_CODE`.
+priv fn encode_bytes(a: arrow.BinaryArray) -> (Codes, TagTable) {
+    let n = a.len()
+    let c = bytes_column(a)
+    let codes: Vec<u32> = Vec.filled(n, NO_CODE)
+    let out: [u32] = codes.slice_mut(0, n)
+    let first_row: Vec<u64> = []
+    let t = new_table(0)
+    let has_nulls = a.null_count() > 0
+    for i in 0..n {
+        if has_nulls && !a.is_valid(i) { continue }
+        let tag = bytes_tag(c, i)
+        let (at, v) = probe_bytes(t, tag, c, first_row, c, i)
+        if v == 0 {
+            t.len += 1
+            v = t.len
+            t.slots[at * 2] = tag
+            t.slots[at * 2 + 1] = v
+            first_row.push(i)
+            if t.len * 4 > t.slots.len() { grow_table(mut t) }
+        }
+        out[i] = (v - 1).to_u32()
     }
-    place_group(mut t, g)
-    g
+    (Codes { codes: move codes, first_row: move first_row }, move t)
 }
 
-priv fn place_group(mut t: GroupTable, g: u64) {
-    let mask = t.slots.len() - 1
-    let at = t.hashes[g] & mask
-    while t.slots[at] != 0 { at = (at + 1) & mask }
-    t.slots[at] = g + 1
+/// Tags that identify a column's values exactly, with nulls given a tag of their own.
+priv fn group_tags(a: arrow.Array, name: str) -> Vec<u64> fails { Error } {
+    if a is .Binary(x) {
+        let (c, _) = encode_bytes(x)
+        let out: Vec<u64> = Vec.filled(x.len(), 0)
+        let dst: [u64] = out.slice_mut(0, x.len())
+        for i in 0..c.codes.len() { dst[i] = c.codes[i].to_u64() }
+        // `NO_CODE` marks nulls. Close the gap so the range stays small.
+        if x.null_count() > 0 {
+            let null_tag = c.first_row.len()
+            for i in 0..dst.len() { if dst[i] == NO_CODE.to_u64() { dst[i] = null_tag } }
+        }
+        return out
+    }
+    let .Some(tags) = ordinals(a) else { fail .UnsupportedType { column: name.clone() } }
+    if a.null_count() == 0 { return tags }
+    let c = encode_tags(tags)
+    let null_tag = c.first_row.len()
+    for i in 0..tags.len() { tags[i] = if a.is_valid(i) { c.codes[i].to_u64() } else { null_tag } }
+    tags
+}
+
+/// Number the distinct rows of `cols`, treating null as a value.
+priv fn encode_rows(b: arrow.RecordBatch, cols: [u64]) -> Codes fails { Error, arrow.Error } {
+    if b.num_rows() >= NO_CODE.to_u64() { fail arrow.Error.SizeLimit }
+    let acc = encode_tags(group_tags(b.column(cols[0]), b.schema().fields[cols[0]].name)?)
+    for k in 1..cols.len() {
+        let next = encode_tags(group_tags(b.column(cols[k]), b.schema().fields[cols[k]].name)?)
+        acc = encode_tags(pair_tags(acc.codes, next.codes, next.first_row.len()))
+    }
+    acc
+}
+
+/// One tag per pair of codes. Both codes are below 2^32, so this can't overflow.
+priv fn pair_tags(a: [u32], b: [u32], b_count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(a.len(), 0)
+    let dst: [u64] = out.slice_mut(0, a.len())
+    for i in 0..a.len() { dst[i] = a[i].to_u64() * b_count + b[i].to_u64() }
+    out
+}
+
+/// Key codes for both sides of a join, in one numbering. `NO_CODE` never matches.
+priv struct JoinCodes {
+    priv left: Vec<u32>,
+    priv right: Vec<u32>,
+    priv count: u64,
+}
+
+priv fn join_column(l: arrow.Array, r: arrow.Array, name: str) -> JoinCodes fails { Error } {
+    if r is .Binary(rx) {
+        if l is .Binary(lx) { return join_bytes(lx, rx) }
+    }
+    let .Some(lt) = ordinals(l) else { fail .UnsupportedType { column: name.clone() } }
+    let .Some(rt) = ordinals(r) else { fail .UnsupportedType { column: name.clone() } }
+    join_tags(lt, valid_flags(l), rt, valid_flags(r))
+}
+
+/// Which rows are valid, or empty when all are.
+priv fn valid_flags(a: arrow.Array) -> Vec<bool> {
+    if a.null_count() == 0 { return [] }
+    let out: Vec<bool> = Vec.with_capacity(a.len())
+    for i in 0..a.len() { out.push(a.is_valid(i)) }
+    out
+}
+
+/// Number the right side's tags, then look the left side's up.
+@overflow(wrap)
+priv fn join_tags(left: [u64], left_ok: [bool], right: [u64], right_ok: [bool]) -> JoinCodes {
+    let r = encode_tags(right)
+    let count = r.first_row.len()
+    let codes: Vec<u32> = Vec.filled(left.len(), NO_CODE)
+    let out: [u32] = codes.slice_mut(0, left.len())
+    let (lo, span) = tag_range(right)
+    if right.len() > 0 && span < DENSE_LIMIT {
+        let lookup: Vec<u32> = Vec.filled(span + 1, NO_CODE)
+        for c in 0..count { lookup[right[r.first_row[c]] - lo] = c.to_u32() }
+        let table: [u32] = lookup.slice_mut(0, span + 1)
+        for i in 0..left.len() {
+            let at = left[i] - lo
+            if at <= span { out[i] = table[at] }
+        }
+    } else if right.len() > 0 {
+        let t = new_table(count)
+        let mask = t.slots.len() / 2 - 1
+        for c in 0..count {
+            let tag = right[r.first_row[c]]
+            let at = mix(tag) & mask
+            while t.slots[at * 2 + 1] != 0 { at = (at + 1) & mask }
+            t.slots[at * 2] = tag
+            t.slots[at * 2 + 1] = c + 1
+        }
+        let slots: [u64] = t.slots
+        for i in 0..left.len() {
+            let tag = left[i]
+            let at = mix(tag) & mask
+            while slots[at * 2 + 1] != 0 {
+                if slots[at * 2] == tag {
+                    out[i] = (slots[at * 2 + 1] - 1).to_u32()
+                    break
+                }
+                at = (at + 1) & mask
+            }
+        }
+    }
+    for i in 0..left_ok.len() { if !left_ok[i] { out[i] = NO_CODE } }
+    let rc = r.codes.clone()
+    for i in 0..right_ok.len() { if !right_ok[i] { rc[i] = NO_CODE } }
+    JoinCodes { left: move codes, right: move rc, count }
+}
+
+priv fn join_bytes(l: arrow.BinaryArray, r: arrow.BinaryArray) -> JoinCodes {
+    let (rc, t) = encode_bytes(r)
+    let lc = bytes_column(l)
+    let own = bytes_column(r)
+    let codes: Vec<u32> = Vec.filled(l.len(), NO_CODE)
+    let out: [u32] = codes.slice_mut(0, l.len())
+    let has_nulls = l.null_count() > 0
+    for i in 0..l.len() {
+        if has_nulls && !l.is_valid(i) { continue }
+        let (_, v) = probe_bytes(t, bytes_tag(lc, i), own, rc.first_row, lc, i)
+        if v != 0 { out[i] = (v - 1).to_u32() }
+    }
+    let count = rc.first_row.len()
+    JoinCodes { left: move codes, right: rc.codes.clone(), count }
+}
+
+/// Combine two key columns' codes into one numbering.
+priv fn join_pair(a: JoinCodes, b: JoinCodes) -> JoinCodes {
+    join_tags(
+        pair_tags(a.left, b.left, b.count + 1), both_present(a.left, b.left),
+        pair_tags(a.right, b.right, b.count + 1), both_present(a.right, b.right),
+    )
+}
+
+priv fn both_present(a: [u32], b: [u32]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(a.len())
+    for i in 0..a.len() { out.push(a[i] != NO_CODE && b[i] != NO_CODE) }
+    out
 }
