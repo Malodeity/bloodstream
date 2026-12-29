@@ -1,0 +1,45 @@
+/// Sorting record batches.
+namespace marrow
+
+/// One column to sort by. Nulls go last unless `nulls_first` is set, in either direction.
+@derive(Eq, Show)
+pub struct SortKey {
+    pub column: str,
+    pub descending: bool = false,
+    pub nulls_first: bool = false,
+}
+
+/// The row order that sorts `b` by `keys`, most significant first. Equal rows keep their order.
+/// NaN sorts above every other number.
+pub fn sort_indices(b: arrow.RecordBatch, keys: [SortKey]) -> Vec<u64> fails { Error } {
+    let cols: Vec<KeyColumn> = []
+    for k in keys { cols.push(key_column(b.column(column_index(b, k.column)?), k.column)?) }
+    let rows: Vec<u64> = Vec.with_capacity(b.num_rows())
+    for i in 0..b.num_rows() { rows.push(i) }
+    rows.sort_by { i, j => compare_rows(cols, keys, i, j) }
+    rows
+}
+
+/// Sort a batch. See [[sort_indices]].
+pub fn sort_batch(b: arrow.RecordBatch, keys: [SortKey]) -> arrow.RecordBatch fails { Error, arrow.Error } {
+    take_batch(b, sort_indices(b, keys)?)?
+}
+
+priv fn compare_rows(cols: [KeyColumn], keys: [SortKey], i: u64, j: u64) -> Ordering {
+    for c in 0..cols.len() {
+        let vi = cols[c].nulls.is_valid(i)
+        let vj = cols[c].nulls.is_valid(j)
+        if vi && vj {
+            let o = key_cmp(cols[c], i, j)
+            if o is .Equal { continue }
+            return if keys[c].descending { reversed(o) } else { o }
+        }
+        if vi == vj { continue }
+        return if vi == keys[c].nulls_first { .Greater } else { .Less }
+    }
+    .Equal
+}
+
+priv fn reversed(o: Ordering) -> Ordering {
+    match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+}

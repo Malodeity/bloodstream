@@ -1,0 +1,168 @@
+/// Grouped aggregation.
+namespace marrow
+
+@derive(Copy, Eq, Show)
+pub enum AggOp {
+    /// Number of non-null values.
+    Count,
+    /// Number of rows. Ignores `column`.
+    CountRows,
+    /// `Int64`, `UInt64` or `Float64`, by input type. Fails with `Overflow` rather than wrapping.
+    Sum,
+    /// Always `Float64`.
+    Mean,
+    /// Smallest value, ignoring NaN unless there is nothing else.
+    Min,
+    /// Largest value, ignoring NaN unless there is nothing else.
+    Max,
+}
+
+/// An aggregate to compute, and the name of the column that holds it.
+@derive(Eq, Show)
+pub struct Agg {
+    pub op: AggOp,
+    pub column: str = "",
+    pub name: str,
+}
+
+/// Group `b` by the columns `keys` and compute `aggs` for each group.
+///
+/// The result has the key columns, then one column per aggregate, with groups in the order they
+/// first appear. Nulls are skipped, and an aggregate over no values is null (`Count` gives 0).
+/// Null keys form a group of their own. With no keys, the whole batch is one group.
+pub fn group_by(
+    b: arrow.RecordBatch,
+    keys: [str],
+    aggs: [Agg],
+) -> arrow.RecordBatch fails { Error, arrow.Error } {
+    let n = b.num_rows()
+    let key_at: Vec<u64> = []
+    for k in keys { key_at.push(column_index(b, k)?) }
+    let cols: Vec<KeyColumn> = []
+    for i in key_at { cols.push(key_column(b.column(i), b.schema().fields[i].name)?) }
+
+    let table = new_table()
+    let ids: Vec<u64> = Vec.with_capacity(n)
+    if keys.len() == 0 {
+        ids = Vec.filled(n, 0)
+    } else {
+        for r in 0..n { ids.push(insert_group(mut table, cols, r)) }
+    }
+    let groups: u64 = if keys.len() == 0 { 1 } else { table.first_row.len() }
+
+    let fields: Vec<arrow.Field> = []
+    let out: Vec<arrow.Array> = []
+    for i in key_at {
+        fields.push(b.schema().fields[i].clone())
+        out.push(gather(b.column(i), table.first_row)?)
+    }
+    for a in aggs {
+        let col = aggregate(b, a, ids, groups)?
+        fields.push(arrow.Field.new(a.name, col.data_type(), !(a.op is .Count | .CountRows)))
+        out.push(move col)
+    }
+    arrow.RecordBatch.with_row_count(arrow.Schema.new(move fields), move out, groups)?
+}
+
+priv fn aggregate(b: arrow.RecordBatch, a: Agg, ids: [u64], groups: u64) -> arrow.Array fails { Error, arrow.Error } {
+    let counts: Vec<i64> = Vec.filled(groups, 0)
+    if a.op is .CountRows {
+        for g in ids { counts[g] += 1 }
+        return arrow.Array.from_i64s(counts)
+    }
+    let at = column_index(b, a.column)?
+    let col = b.column(at)
+    for r in 0..ids.len() {
+        if col.is_valid(r) { counts[ids[r]] += 1 }
+    }
+    match a.op {
+        .Count | .CountRows => arrow.Array.from_i64s(counts),
+        .Min => gather(col, best_rows(key_column(col, a.column)?, ids, groups, .Less))?,
+        .Max => gather(col, best_rows(key_column(col, a.column)?, ids, groups, .Greater))?,
+        .Sum | .Mean => {
+            let .Primitive(x) = col else { fail Error.UnsupportedType { column: a.column.clone() } }
+            sum_or_mean(x, a, ids, counts)?
+        }
+    }
+}
+
+/// The row holding each group's extreme value, or `NO_ROW`.
+priv fn best_rows(k: KeyColumn, ids: [u64], groups: u64, want: Ordering) -> Vec<u64> {
+    let best: Vec<u64> = Vec.filled(groups, NO_ROW)
+    for r in 0..ids.len() {
+        if !k.nulls.is_valid(r) { continue }
+        let g = ids[r]
+        let cur = best[g]
+        if cur == NO_ROW {
+            best[g] = r
+        } else if key_is_nan(k, r) {
+            continue
+        } else if key_is_nan(k, cur) || key_cmp(k, r, cur) == want {
+            best[g] = r
+        }
+    }
+    best
+}
+
+/// The largest `Int64` and `UInt64` share NaN's ordinal, so check the type too.
+@inline(always)
+priv fn key_is_nan(k: KeyColumn, i: u64) -> bool {
+    k.is_float && k.ords[i] == NAN_ORDINAL
+}
+
+priv fn sum_or_mean(x: arrow.PrimitiveArray, a: Agg, ids: [u64], counts: [i64]) -> arrow.Array fails { Error } {
+    let groups = counts.len()
+    let dt = x.data_type()
+    let src = x.raw_values()
+    let signed = dt is .Int8 | .Int16 | .Int32 | .Int64
+    let unsigned = dt is .UInt8 | .UInt16 | .UInt32 | .UInt64
+    let float = dt is .Float32 | .Float64
+    if !signed && !unsigned && !float { fail .UnsupportedType { column: a.column.clone() } }
+
+    if a.op is .Sum && !float {
+        let ords = ordinals(x) ?? []
+        if signed {
+            let sums: Vec<i64> = Vec.filled(groups, 0)
+            for r in 0..ids.len() {
+                if !x.is_valid(r) { continue }
+                sums[ids[r]] = sums[ids[r]].checked_add((ords[r] ^ SIGN).to_i64()) ?? { fail Error.Overflow }
+            }
+            let out = arrow.PrimitiveBuilder.with_capacity<i64>(groups)
+            for g in 0..groups { if counts[g] > 0 { out.append(sums[g]) } else { out.append_null() } }
+            return out.finish()
+        }
+        let sums: Vec<u64> = Vec.filled(groups, 0)
+        for r in 0..ids.len() {
+            if !x.is_valid(r) { continue }
+            sums[ids[r]] = sums[ids[r]].checked_add(ords[r]) ?? { fail Error.Overflow }
+        }
+        let out = arrow.PrimitiveBuilder.with_capacity<u64>(groups)
+        for g in 0..groups { if counts[g] > 0 { out.append(sums[g]) } else { out.append_null() } }
+        return out.finish()
+    }
+
+    let sums: Vec<f64> = Vec.filled(groups, 0.0)
+    if dt is .Float64 {
+        for r in 0..ids.len() {
+            if x.is_valid(r) { sums[ids[r]] += std.f64.from_bits(std.bytes.load_u64_le(src, r * 8)) }
+        }
+    } else if dt is .Float32 {
+        for r in 0..ids.len() {
+            if x.is_valid(r) { sums[ids[r]] += std.f32.from_bits(std.bytes.load_u32_le(src, r * 4)).to_f64() }
+        }
+    } else {
+        let ords = ordinals(x) ?? []
+        for r in 0..ids.len() {
+            if x.is_valid(r) {
+                sums[ids[r]] += if signed { (ords[r] ^ SIGN).to_i64().to_f64() } else { ords[r].to_f64() }
+            }
+        }
+    }
+    let out = arrow.PrimitiveBuilder.with_capacity<f64>(groups)
+    for g in 0..groups {
+        if counts[g] == 0 { out.append_null() }
+        else if a.op is .Mean { out.append(sums[g] / counts[g].to_f64()) }
+        else { out.append(sums[g]) }
+    }
+    out.finish()
+}

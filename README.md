@@ -1,0 +1,67 @@
+# marrow
+
+Parquet to Arrow for [Blood](https://github.com/anomalyco/blood), plus sort, group-by and join.
+
+Blood's own `parquet` package can sum and filter a file but can't hand you its rows. `marrow` reads
+Parquet into Blood's standard `arrow.RecordBatch`, so any package that speaks `arrow` can use the result.
+
+**Early, like Blood itself.** Built and tested with Blood v0.0.26 on macOS arm64.
+
+## Add it
+
+`marrow` is a Git package: Blood fetches the source and compiles it into your program.
+
+```sh
+blood pkg add github:OWNER/marrow@v0.1.0
+blood pkg add arrow
+```
+
+You need `arrow` as well if your code names its types, such as `arrow.RecordBatch`.
+
+## Use it
+
+```blood
+fn sales_by_city(path: str) -> arrow.RecordBatch
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, marrow.Error, marrow.parquet.Error, arrow.Error }
+{
+    let file = std.sys.Fs.read(path)?
+    let sales = marrow.concat(marrow.read_parquet(file, ["city", "amount"])?)?
+    let totals = marrow.group_by(sales, ["city"], [
+        marrow.Agg { op: .Sum, column: "amount", name: "total" },
+        marrow.Agg { op: .CountRows, name: "orders" },
+    ])?
+    marrow.sort_batch(totals, [marrow.SortKey { column: "total", descending: true }])?
+}
+```
+
+| Function | Does |
+|---|---|
+| `read_parquet(file, columns)` | One batch per row group. Decodes only the columns you name; `[]` means all |
+| `read_schema(file)` | The file's Arrow schema, without reading data |
+| `concat(batches)` | Joins batches end to end |
+| `take(array, rows)`, `take_batch(batch, rows)` | Picks rows by number |
+| `sort_batch(batch, keys)`, `sort_indices(batch, keys)` | Stable sort by one or more columns |
+| `group_by(batch, keys, aggs)` | `Count`, `CountRows`, `Sum`, `Mean`, `Min`, `Max` |
+| `join(left, right, left_on, right_on, kind)` | `Inner` or `Left` hash join |
+
+To filter rows, use `arrow.filter_batch`.
+
+## Rules worth knowing
+
+- Aggregates skip nulls. Null keys form their own group in `group_by`, and never match in `join`.
+- `Sum` over integers fails with `Overflow` instead of wrapping.
+- NaN sorts above every number, and `Min` and `Max` ignore it.
+
+## Limits
+
+- **Types:** integers, floats, booleans, strings, binary, dates, times and timestamps. Decimals,
+  `INT96`, fixed-length binary and nested columns fail with an error.
+- **Encodings:** plain, dictionary, RLE booleans and `DELTA_BINARY_PACKED`. Codecs: Snappy, Gzip, Zstd or none.
+- **Checksums:** page CRCs aren't checked, so some corruption inside a page goes unnoticed.
+- **Memory:** the whole file and result must fit. Everything runs on one thread.
+
+## Licence
+
+The files in `parquet/`, except `column.blood`, are adapted from Blood's `parquet` package. See
+[LICENSE-BLOOD](LICENSE-BLOOD) (MIT, Copyright (c) 2026 Anomaly).

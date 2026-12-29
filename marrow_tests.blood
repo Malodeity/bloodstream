@@ -1,0 +1,128 @@
+/// Tests against a file written by pyarrow, and the null, NaN and overflow rules.
+namespace marrow
+
+/// Five rows in two row groups (Snappy, dictionary pages), written by pyarrow 25:
+/// city=[Oslo,null,Lima,Oslo,Lima] sales=[10,20,null,-5,7] price=[1.5,2.5,0.5,null,4]
+/// open=[T,F,null,T,T] day=[1,2,3,null,5] at=[1000,null,3000,4000,5000] small=[-1,2,null,4,-128]
+priv const FIXTURE: str = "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"
+
+priv fn fixture() -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(FIXTURE), .Standard) ?? [] }
+
+priv fn all_rows() -> arrow.RecordBatch fails { Error, parquet.Error, arrow.Error } {
+    concat(read_parquet(fixture(), [])?)?
+}
+
+priv fn i64s(b: arrow.RecordBatch, name: str) -> Vec<Option<i64>> {
+    let out: Vec<Option<i64>> = []
+    if b.column_by_name(name) is .Some(a) {
+        if a is .Primitive(x) {
+            for i in 0..x.len() { out.push(if x.is_valid(i) { .Some(x.i64_at(i)) } else { .None }) }
+        }
+    }
+    out
+}
+
+priv fn strs(b: arrow.RecordBatch, name: str) -> Vec<Option<str>> fails { arrow.Error } {
+    let out: Vec<Option<str>> = []
+    if b.column_by_name(name) is .Some(a) {
+        if a is .Binary(x) {
+            for i in 0..x.len() { out.push(x.get_str(i)?) }
+        }
+    }
+    out
+}
+
+priv fn batch(name: str, move a: arrow.Array) -> arrow.RecordBatch fails { arrow.Error } {
+    let f = arrow.Field.new(name, a.data_type(), true)
+    arrow.RecordBatch.new(arrow.Schema.new([move f]), [move a])?
+}
+
+test "read_parquet decodes every column and keeps types and nulls" {
+    let parts = read_parquet(fixture(), [])?
+    assert parts.len() == 2
+    assert parts[0].num_rows() == 3
+    let b = concat(parts)?
+    assert strs(b, "city")? == [.Some("Oslo"), .None, .Some("Lima"), .Some("Oslo"), .Some("Lima")]
+    assert i64s(b, "sales") == [.Some(10), .Some(20), .None, .Some(-5), .Some(7)]
+    let types: Vec<arrow.DataType> = []
+    for f in b.schema().fields { types.push(f.data_type.clone()) }
+    assert types == [
+        .Utf8, .Int64, .Float32, .Boolean, .Date32,
+        .Timestamp { unit: .Microsecond, timezone: .None }, .Int8,
+    ]
+    assert b.column(3) is .Boolean(o) && o.get(0) == .Some(true) && o.get(1) == .Some(false) && o.get(2) is .None
+    assert b.column(6) is .Primitive(s) && s.i8_at(4) == -128 && !s.is_valid(2)
+}
+
+test "read_parquet projects by name and rejects unknown names" {
+    let b = concat(read_parquet(fixture(), ["sales", "city"])?)?
+    assert b.num_columns() == 2
+    assert b.schema().fields[0].name == "sales"
+    let missing: Option<Vec<arrow.RecordBatch>> = try read_parquet(fixture(), ["nope"])
+    assert missing is .None
+}
+
+test "damaged files fail instead of trapping" {
+    let file = fixture()
+    for n in 0..file.len() {
+        let cut: Option<Vec<arrow.RecordBatch>> = try read_parquet(file[0..n], [])
+        assert cut is .None
+    }
+}
+
+test "sort_batch orders by several keys and places nulls" {
+    let b = sort_batch(all_rows()?, [SortKey { column: "city" }, SortKey { column: "sales", descending: true }])?
+    assert strs(b, "city")? == [.Some("Lima"), .Some("Lima"), .Some("Oslo"), .Some("Oslo"), .None]
+    assert i64s(b, "sales") == [.Some(7), .None, .Some(10), .Some(-5), .Some(20)]
+}
+
+test "group_by skips nulls and keeps null keys" {
+    let b = group_by(all_rows()?, ["city"], [
+        Agg { op: .Sum, column: "sales", name: "total" },
+        Agg { op: .Count, column: "sales", name: "n" },
+        Agg { op: .CountRows, name: "rows" },
+        Agg { op: .Max, column: "sales", name: "top" },
+    ])?
+    assert strs(b, "city")? == [.Some("Oslo"), .None, .Some("Lima")]
+    assert i64s(b, "total") == [.Some(5), .Some(20), .Some(7)]
+    assert i64s(b, "n") == [.Some(2), .Some(1), .Some(1)]
+    assert i64s(b, "rows") == [.Some(2), .Some(1), .Some(2)]
+    assert i64s(b, "top") == [.Some(10), .Some(20), .Some(7)]
+}
+
+test "group_by with no keys gives one row, even for an empty batch" {
+    let empty = batch("x", arrow.Array.from_i64s([]))?
+    let b = group_by(empty, [], [Agg { op: .Sum, column: "x", name: "s" }, Agg { op: .CountRows, name: "n" }])?
+    assert i64s(b, "s") == [.None]
+    assert i64s(b, "n") == [.Some(0)]
+}
+
+test "group_by treats zeros as equal and NaNs as equal" {
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0000)
+    let other_nan = std.f64.from_bits(0xfff8_0000_0000_0001)
+    let b = batch("x", arrow.Array.from_f64s([0.0, -0.0, nan, other_nan]))?
+    assert group_by(b, ["x"], [])?.num_rows() == 2
+}
+
+test "an integer sum that overflows fails" {
+    let b = batch("x", arrow.Array.from_i64s([std.i64.MAX, 1]))?
+    let r: Option<arrow.RecordBatch> = try group_by(b, [], [Agg { op: .Sum, column: "x", name: "s" }])
+    assert r is .None
+}
+
+test "join matches duplicates, skips null keys and renames clashes" {
+    let left = all_rows()?
+    let l = take_batch(left, [0, 1, 2])?
+    let inner = join(l, left, ["city"], ["city"], .Inner)?
+    assert i64s(inner, "sales") == [.Some(10), .Some(10), .None, .None]
+    assert i64s(inner, "sales_right") == [.Some(10), .Some(-5), .None, .Some(7)]
+    let outer = join(l, left, ["city"], ["city"], .Left)?
+    assert outer.num_rows() == 5
+    assert i64s(outer, "sales") == [.Some(10), .Some(10), .Some(20), .None, .None]
+    assert i64s(outer, "sales_right") == [.Some(10), .Some(-5), .None, .None, .Some(7)]
+}
+
+test "take rejects rows past the end" {
+    let r: Option<arrow.Array> = try take(arrow.Array.from_i64s([1, 2]), [2])
+    assert r is .None
+}

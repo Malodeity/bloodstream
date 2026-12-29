@@ -1,0 +1,174 @@
+/// Row selection and concatenation.
+namespace marrow
+
+/// Stands for "no row" in internal row lists; [[gather]] turns it into a null.
+priv const NO_ROW: u64 = std.u64.MAX
+
+/// Copy the given rows of `a`, in order. Rows may repeat.
+pub fn take(a: arrow.Array, rows: [u64]) -> arrow.Array fails { Error, arrow.Error } {
+    let n = a.len()
+    for r in rows {
+        if r >= n { fail arrow.Error.OutOfBounds }
+    }
+    gather(a, rows)?
+}
+
+/// [[take]] on every column of a batch.
+pub fn take_batch(b: arrow.RecordBatch, rows: [u64]) -> arrow.RecordBatch fails { Error, arrow.Error } {
+    let cols: Vec<arrow.Array> = Vec.with_capacity(b.num_columns())
+    for i in 0..b.num_columns() { cols.push(take(b.column(i), rows)?) }
+    arrow.RecordBatch.with_row_count(b.schema().to_owned(), move cols, rows.len())?
+}
+
+/// Copy rows that are in range or `NO_ROW`.
+priv fn gather(a: arrow.Array, rows: [u64]) -> arrow.Array fails { Error, arrow.Error } {
+    let nulls = arrow.NullBuilder.new()
+    for r in rows {
+        if r != NO_ROW && a.is_valid(r) { nulls.append_valid() } else { nulls.append_null() }
+    }
+    let nulls = nulls.finish()
+    let n = rows.len()
+    match a {
+        .Boolean(x) => {
+            let bits = arrow.BitmapBuilder.with_capacity(n)
+            for r in rows { bits.append(r != NO_ROW && x.value(r)) }
+            arrow.Array.Boolean(arrow.BooleanArray.from_parts(bits.finish_buffer(), move nulls, 0, n)?)
+        }
+        .Primitive(x) => {
+            let width = x.byte_width()
+            let src = x.raw_values()
+            let out: Vec<u8> = Vec.filled(n * width, 0)
+            let dst: [u8] = out.slice_mut(0, n * width)
+            for i in 0..n {
+                let r = rows[i]
+                if r == NO_ROW { continue }
+                if width == 8 {
+                    std.bytes.store_u64_le_slice(mut dst, i * 8, std.bytes.load_u64_le(src, r * 8))
+                } else if width == 4 {
+                    std.bytes.store_u32_le_slice(mut dst, i * 4, std.bytes.load_u32_le(src, r * 4))
+                } else {
+                    for k in 0..width { dst[i * width + k] = src[r * width + k] }
+                }
+            }
+            arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(
+                x.data_type().to_owned(), buffer_of(move out), move nulls, 0, n,
+            )?)
+        }
+        .Binary(x) => {
+            let data: Vec<u8> = []
+            let offsets = BinaryOffsets.new(x.is_large(), n)
+            for r in rows {
+                if r != NO_ROW && x.is_valid(r) { data.push_bytes(x.bytes_at(r)) }
+                offsets.push(data.len())?
+            }
+            arrow.Array.Binary(arrow.BinaryArray.from_parts(
+                binary_kind(x), buffer_of(move offsets.bytes), buffer_of(move data), move nulls, 0, n,
+            )?)
+        }
+        _ => fail Error.UnsupportedType { column: "" },
+    }
+}
+
+/// Join batches with the same columns into one.
+pub fn concat(batches: [arrow.RecordBatch]) -> arrow.RecordBatch fails { Error, arrow.Error } {
+    if batches.len() == 0 { return arrow.RecordBatch.new_empty(arrow.Schema.new([]))? }
+    let schema = batches[0].schema().to_owned()
+    let rows: u64 = 0
+    for b in batches {
+        if b.num_columns() != schema.num_fields() { fail Error.SchemaMismatch }
+        for i in 0..schema.num_fields() {
+            if b.schema().fields[i].name != schema.fields[i].name
+                || b.schema().fields[i].data_type != schema.fields[i].data_type { fail Error.SchemaMismatch }
+            if b.schema().fields[i].nullable { schema.fields[i].nullable = true }
+        }
+        rows += b.num_rows()
+    }
+    let cols: Vec<arrow.Array> = []
+    for c in 0..schema.num_fields() { cols.push(concat_column(batches, c, rows)?) }
+    arrow.RecordBatch.with_row_count(move schema, move cols, rows)?
+}
+
+priv fn concat_column(batches: [arrow.RecordBatch], c: u64, rows: u64) -> arrow.Array fails { Error, arrow.Error } {
+    let nulls = arrow.NullBuilder.new()
+    for b in batches {
+        let a = b.column(c)
+        if a.null_count() == 0 {
+            nulls.append_n_valid(a.len())
+        } else {
+            for i in 0..a.len() {
+                if a.is_valid(i) { nulls.append_valid() } else { nulls.append_null() }
+            }
+        }
+    }
+    let nulls = nulls.finish()
+    match batches[0].column(c) {
+        .Boolean(_) => {
+            let bits = arrow.BitmapBuilder.with_capacity(rows)
+            for b in batches {
+                if b.column(c) is .Boolean(x) { for i in 0..x.len() { bits.append(x.value(i)) } }
+            }
+            arrow.Array.Boolean(arrow.BooleanArray.from_parts(bits.finish_buffer(), move nulls, 0, rows)?)
+        }
+        .Primitive(first) => {
+            let out: Vec<u8> = Vec.with_capacity(rows * first.byte_width())
+            for b in batches {
+                if b.column(c) is .Primitive(x) { out.push_bytes(x.raw_values()) }
+            }
+            arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(
+                first.data_type().to_owned(), buffer_of(move out), move nulls, 0, rows,
+            )?)
+        }
+        .Binary(first) => {
+            let data: Vec<u8> = []
+            let offsets = BinaryOffsets.new(first.is_large(), rows)
+            for b in batches {
+                if b.column(c) is .Binary(x) {
+                    for i in 0..x.len() {
+                        if x.is_valid(i) { data.push_bytes(x.bytes_at(i)) }
+                        offsets.push(data.len())?
+                    }
+                }
+            }
+            arrow.Array.Binary(arrow.BinaryArray.from_parts(
+                binary_kind(first), buffer_of(move offsets.bytes), buffer_of(move data), move nulls, 0, rows,
+            )?)
+        }
+        _ => fail Error.UnsupportedType { column: batches[0].schema().fields[c].name.clone() },
+    }
+}
+
+/// Little-endian `i32` or `i64` end offsets, starting at zero.
+priv struct BinaryOffsets {
+    priv bytes: Vec<u8>,
+    priv large: bool,
+}
+
+priv fn BinaryOffsets.new(large: bool, n: u64) -> BinaryOffsets {
+    let bytes: Vec<u8> = Vec.with_capacity((n + 1) * if large { 8 } else { 4 })
+    if large { bytes.push_u64_le(0) } else { bytes.push_u32_le(0) }
+    BinaryOffsets { bytes: move bytes, large }
+}
+
+@inline(always)
+priv fn BinaryOffsets.push(mut o: BinaryOffsets, end: u64) fails { arrow.Error } {
+    if o.large {
+        o.bytes.push_u64_le(end)
+    } else {
+        if end > 2_147_483_647 { fail .IntegerOverflow }
+        o.bytes.push_u32_le(end.to_u32())
+    }
+}
+
+priv fn binary_kind(a: arrow.BinaryArray) -> arrow.BinaryKind {
+    if a.is_utf8() {
+        if a.is_large() { .LargeUtf8 } else { .Utf8 }
+    } else if a.is_large() { .LargeBinary } else { .Binary }
+}
+
+priv fn buffer_of(move v: Vec<u8>) -> arrow.Buffer {
+    arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(move v))
+}
+
+priv fn column_index(b: arrow.RecordBatch, name: str) -> u64 fails { Error } {
+    b.schema().index_of(name) ?? { fail .ColumnNotFound { name: name.clone() } }
+}

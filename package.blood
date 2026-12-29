@@ -1,0 +1,8 @@
+/// `marrow`: reads Parquet files into Arrow record batches, and sorts, groups and joins them.
+Package {
+    name: "marrow"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "arrow", source: .Blood }, Dep { name: "snappy", source: .Blood }]
+}

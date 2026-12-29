@@ -1,0 +1,65 @@
+/// Reads Parquet files into Arrow record batches.
+namespace marrow
+
+/// What can go wrong outside Parquet decoding and Arrow itself.
+@derive(Eq, Show)
+pub enum Error {
+    ColumnNotFound { name: str },
+    /// The operation doesn't support this column's type.
+    UnsupportedType { column: str },
+    /// Join key columns differ in number or type.
+    KeyMismatch,
+    /// Batches passed to [[concat]] have different columns.
+    SchemaMismatch,
+    /// An integer `Sum` doesn't fit in 64 bits.
+    Overflow,
+}
+
+/// The Arrow schema of a Parquet file.
+pub fn read_schema(file: [u8]) -> arrow.Schema fails { parquet.Error } {
+    schema_of(parquet.read_metadata(file)?)?
+}
+
+priv fn schema_of(meta: parquet.FileMetaData) -> arrow.Schema fails { parquet.Error } {
+    let fields: Vec<arrow.Field> = Vec.with_capacity(meta.leaves.len())
+    for leaf in meta.leaves {
+        fields.push(arrow.Field.new(leaf.name, parquet.arrow_type(leaf)?, leaf.repetition == .Optional))
+    }
+    arrow.Schema.new(move fields)
+}
+
+/// Read the named columns, in the order given, as one record batch per row group.
+/// An empty `columns` reads them all. Columns you don't name are never decoded.
+///
+/// `file` holds the whole file, for example from `std.sys.Fs.read`.
+pub fn read_parquet(
+    file: [u8],
+    columns: [str],
+) -> Vec<arrow.RecordBatch> fails { Error, parquet.Error, arrow.Error } {
+    let meta = parquet.read_metadata(file)?
+    let picked: Vec<u64> = []
+    if columns.len() == 0 {
+        for i in 0..meta.leaves.len() { picked.push(i) }
+    }
+    for name in columns {
+        let at = for i in 0..meta.leaves.len() {
+            if meta.leaves[i].name == name { break i }
+        } else { fail Error.ColumnNotFound { name: name.clone() } }
+        picked.push(at)
+    }
+    let fields: Vec<arrow.Field> = []
+    for i in picked {
+        let leaf = meta.leaves.get_view(i) ?? { fail parquet.Error.InvalidPage }
+        fields.push(arrow.Field.new(leaf.name, parquet.arrow_type(leaf)?, leaf.repetition == .Optional))
+    }
+    let schema = arrow.Schema.new(move fields)
+    let out: Vec<arrow.RecordBatch> = []
+    for rg in 0..meta.row_groups.len() {
+        let cols: Vec<arrow.Array> = []
+        for i in picked { cols.push(parquet.read_column(file, meta, rg, i)?) }
+        out.push(arrow.RecordBatch.with_row_count(
+            schema.clone(), move cols, meta.row_groups[rg].num_rows.to_u64(),
+        )?)
+    }
+    out
+}

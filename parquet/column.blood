@@ -1,0 +1,324 @@
+/// Decodes one Parquet column chunk into an Arrow array.
+namespace marrow.parquet
+
+/// Decode buffers reused across pages.
+priv struct QueryScratch {
+    priv page_buf: Vec<u8> = [],
+    priv dict_buf: Vec<u8> = [],
+    priv dict_i32: Vec<i32> = [],
+    priv dict_i64: Vec<i64> = [],
+    priv dict_f64: Vec<f64> = [],
+    priv dict_str_data: Vec<u8> = [],
+    priv dict_str_off: Vec<u64> = [],
+    priv codes: Vec<u32> = [],
+    priv def_bits: Vec<u64> = [],
+    priv delta_vals: Vec<i64> = [],
+    priv zstd: std.compress.zstd.DecompressScratch,
+}
+
+/// Read and validate the footer of an in-memory Parquet file.
+pub fn read_metadata(file: [u8]) -> FileMetaData fails { Error } {
+    let file_len = file.len()
+    if file_len < 12 { fail .Truncated }
+    if !has_parquet_magic(file, 0) { fail .InvalidMagic }
+    let footer_len = parse_footer_len(file[file_len - 8..file_len], file_len)?
+    let start = file_len - 8 - footer_len
+    parse_file_metadata(file[start..start + footer_len])?
+}
+
+/// The Arrow type a Parquet column decodes to.
+pub fn arrow_type(leaf: LeafColumn) -> arrow.DataType fails { Error } {
+    let unsupported = Error.UnsupportedType { code: physical_type_code(leaf.phys_type) }
+    match leaf.phys_type {
+        .Boolean if leaf.logical is .Plain => .Boolean,
+        .Float if leaf.logical is .Plain => .Float32,
+        .Double if leaf.logical is .Plain => .Float64,
+        .ByteArray => match leaf.logical {
+            .Text => .Utf8,
+            .Plain => .Binary,
+            _ => fail unsupported,
+        },
+        .Int32 => match leaf.logical {
+            .Plain => .Int32,
+            .Date => .Date32,
+            .Time(.Millis) => .Time32 { unit: .Millisecond },
+            .Integer { bits: 8, signed } => if signed { .Int8 } else { .UInt8 },
+            .Integer { bits: 16, signed } => if signed { .Int16 } else { .UInt16 },
+            .Integer { bits: 32, signed } => if signed { .Int32 } else { .UInt32 },
+            _ => fail unsupported,
+        },
+        .Int64 => match leaf.logical {
+            .Plain => .Int64,
+            .Time(.Micros) => .Time64 { unit: .Microsecond },
+            .Time(.Nanos) => .Time64 { unit: .Nanosecond },
+            .Timestamp { unit, utc } => .Timestamp {
+                unit: match unit { .Millis => .Millisecond, .Micros => .Microsecond, .Nanos => .Nanosecond },
+                timezone: if utc { .Some("UTC") } else { .None },
+            },
+            .Integer { bits: 64, signed } => if signed { .Int64 } else { .UInt64 },
+            _ => fail unsupported,
+        },
+        _ => fail unsupported,
+    }
+}
+
+/// Call `f(row, value)` for each valid row of a page, in order. `value` counts non-null values only.
+@inline(always)
+priv fn for_each_valid(pp: PreparedPage, def_bits: [u64], f: (u64, u64) -> () fails E) fails E {
+    let vi: u64 = 0
+    for w in 0..bitset_words(pp.num_values) {
+        let base = w * 64
+        let left = pp.num_values - base
+        let word: u64 = if pp.all_valid { std.u64.MAX } else { def_bits[w] }
+        let bits: u64 = if left < 64 { word & ((1u64 << left) - 1) } else { word }
+        while bits != 0 {
+            f(base + bits.trailing_zeros(), vi)?
+            vi += 1
+            bits &= bits - 1
+        }
+    }
+}
+
+priv fn append_validity(pp: PreparedPage, def_bits: [u64], mut nulls: arrow.NullBuilder) {
+    if pp.all_valid {
+        nulls.append_n_valid(pp.num_values)
+    } else if pp.non_null == 0 {
+        nulls.append_n_null(pp.num_values)
+    } else {
+        for i in 0..pp.num_values {
+            if (def_bits[i >> 6] >> (i & 63)) & 1 == 1 { nulls.append_valid() } else { nulls.append_null() }
+        }
+    }
+}
+
+/// Decode one page of 4- or 8-byte values into the zeroed little-endian slots `dst`.
+priv fn decode_fixed_page(
+    pp: PreparedPage,
+    pay: [u8],
+    width: u64,
+    dict_len: Option<u64>,
+    def_bits: [u64],
+    dict_i32: [i32],
+    dict_i64: [i64],
+    mut codes: Vec<u32>,
+    mut delta_vals: Vec<i64>,
+    mut dst: [u8],
+) fails { Error } {
+    if pp.encoding == .Plain {
+        if pp.non_null > pay.len() / width { fail .Truncated }
+        if width == 8 {
+            for_each_valid(pp, def_bits) { row, v =>
+                std.bytes.store_u64_le_slice(mut dst, row * 8, std.bytes.load_u64_le(pay, v * 8))
+            }
+        } else {
+            for_each_valid(pp, def_bits) { row, v =>
+                std.bytes.store_u32_le_slice(mut dst, row * 4, std.bytes.load_u32_le(pay, v * 4))
+            }
+        }
+    } else if pp.encoding == .PlainDictionary || pp.encoding == .RleDictionary {
+        let .Some(n) = dict_len else { fail .InvalidDictionary }
+        decode_dict_codes(pay, pp.non_null, mut codes)?
+        for_each_valid(pp, def_bits) { row, v =>
+            let code = codes[v].to_u64()
+            if code >= n { fail Error.InvalidDictionary }
+            if width == 8 {
+                std.bytes.store_u64_le_slice(mut dst, row * 8, dict_i64[code].to_u64())
+            } else {
+                std.bytes.store_u32_le_slice(mut dst, row * 4, dict_i32[code].to_u32())
+            }
+        }
+    } else if pp.encoding == .DeltaBinaryPacked {
+        decode_delta_binary_packed_i64(pay, pp.non_null, width == 4, mut delta_vals)?
+        for_each_valid(pp, def_bits) { row, v =>
+            if width == 8 {
+                std.bytes.store_u64_le_slice(mut dst, row * 8, delta_vals[v].to_u64())
+            } else {
+                std.bytes.store_u32_le_slice(mut dst, row * 4, delta_vals[v].to_i32().to_u32())
+            }
+        }
+    } else {
+        fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+    }
+}
+
+/// Decode `RLE_DICTIONARY` / `PLAIN_DICTIONARY` codes, which start with a one-byte bit width.
+priv fn decode_dict_codes(payload: [u8], count: u64, mut codes: Vec<u32>) fails { Error } {
+    if count == 0 { return }
+    if payload.len() == 0 { fail .Truncated }
+    let _ = decode_rle_u32(payload[1..payload.len()], payload[0].to_u64(), count, mut codes)?
+}
+
+/// Append one string or binary value and its end offset.
+@inline(always)
+priv fn push_value(mut data: Vec<u8>, mut offsets: Vec<u8>, bytes: [u8]) fails { Error } {
+    data.push_bytes(bytes)
+    if data.len() > 2_147_483_647 { fail .SizeLimit }
+    offsets.push_u32_le(data.len().to_u32())
+}
+
+/// Decode column `col` of row group `rg` into an Arrow array.
+pub fn read_column(
+    file: [u8],
+    meta: FileMetaData,
+    rg: u64,
+    col: u64,
+) -> arrow.Array fails { Error, arrow.Error } {
+    if rg >= meta.row_groups.len() || col >= meta.leaves.len() { fail Error.InvalidPage }
+    let group = meta.row_groups.get_view(rg) ?? { fail Error.InvalidPage }
+    let leaf = meta.leaves.get_view(col) ?? { fail Error.InvalidPage }
+    if group.columns[col].file_path is .Some(_) {
+        fail Error.UnsupportedSchema { msg: "external column chunks are not supported" }
+    }
+    let .Some(cm) = group.columns[col].meta_data else { fail Error.InvalidPage }
+    let rows = group.num_rows.to_u64()
+    if rows > MAX_RG_ROWS { fail Error.SizeLimit }
+    if cm.num_values.to_u64() != rows || cm.phys_type != leaf.phys_type { fail Error.InvalidPage }
+
+    let dt = arrow_type(leaf)?
+    let (start, clen) = column_chunk_span(cm, file.len())?
+    let chunk = file[start..start + clen]
+    let pt = leaf.phys_type
+    // Floats decode as same-width integers: only the bits matter here.
+    let raw_pt: PhysicalType = match pt { .Float => .Int32, .Double => .Int64, _ => pt }
+    let width: u64 = match raw_pt { .Int32 => 4, .Int64 => 8, _ => 0 }
+    let is_optional = leaf.repetition == .Optional
+
+    let sc = QueryScratch { zstd: std.compress.zstd.DecompressScratch.new() }
+    let scan = ChunkScan {}
+    let nulls = arrow.NullBuilder.new()
+    let values: Vec<u8> = []
+    let offsets: Vec<u8> = []
+    let bools = arrow.BitmapBuilder.new()
+    if pt == .ByteArray { offsets.push_u32_le(0) }
+
+    let seen: u64 = 0
+    while seen < rows {
+        let (hdr, b0, b1, _) = next_data_page(mut scan, chunk, cm.codec, raw_pt, rows - seen, mut sc)?
+        let body = chunk[b0..b1]
+        let pp = prepare_data_page(hdr, body, cm.codec, is_optional, mut sc)?
+        if pp.num_values == 0 { continue }
+        seen += pp.num_values
+        append_validity(pp, sc.def_bits, mut nulls)
+        let pay = page_payload(pp, body, sc.page_buf.view_of())
+        if width > 0 {
+            let at = values.len()
+            let end = at + pp.num_values * width
+            if pp.all_valid && pp.encoding == .Plain {
+                if pp.num_values > pay.len() / width { fail Error.Truncated }
+                values.push_bytes(pay[0..pp.num_values * width])
+            } else {
+                values.resize_u8(end, 0)
+                if pp.non_null > 0 {
+                    let dst: [u8] = values.slice_mut(at, end)
+                    decode_fixed_page(
+                        pp, pay, width, scan.dict_len, sc.def_bits, sc.dict_i32, sc.dict_i64,
+                        mut sc.codes, mut sc.delta_vals, mut dst,
+                    )?
+                }
+            }
+        } else if pt == .Boolean {
+            append_bool_page(pp, pay, sc.def_bits, mut sc.codes, mut bools)?
+        } else {
+            append_bytes_page(pp, pay, scan.dict_len, sc.def_bits, sc.dict_str_data, sc.dict_str_off,
+                mut sc.codes, mut values, mut offsets)?
+        }
+    }
+
+    let nulls = nulls.finish()
+    if pt == .Boolean {
+        return arrow.Array.Boolean(arrow.BooleanArray.from_parts(bools.finish_buffer(), move nulls, 0, rows)?)
+    }
+    if pt == .ByteArray {
+        let kind: arrow.BinaryKind = if dt is .Utf8 { .Utf8 } else { .Binary }
+        return arrow.Array.Binary(arrow.BinaryArray.from_parts(
+            kind, buffer_of(move offsets), buffer_of(move values), move nulls, 0, rows,
+        )?)
+    }
+    let narrow = dt.primitive_byte_width() ?? width
+    if narrow < width { values = narrow_ints(values, width, narrow) }
+    arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move dt, buffer_of(move values), move nulls, 0, rows)?)
+}
+
+priv fn buffer_of(move v: Vec<u8>) -> arrow.Buffer {
+    arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(move v))
+}
+
+/// Keep the low `narrow` bytes of each `width`-byte little-endian integer.
+priv fn narrow_ints(src: [u8], width: u64, narrow: u64) -> Vec<u8> {
+    let n = src.len() / width
+    let out: Vec<u8> = Vec.with_capacity(n * narrow)
+    for i in 0..n { out.push_bytes(src[i * width..i * width + narrow]) }
+    out
+}
+
+priv fn append_bool_page(
+    pp: PreparedPage,
+    pay: [u8],
+    def_bits: [u64],
+    mut codes: Vec<u32>,
+    mut out: arrow.BitmapBuilder,
+) fails { Error } {
+    let next: u64 = 0
+    if pp.encoding == .Plain {
+        if pp.non_null > pay.len() * 8 { fail .Truncated }
+        for_each_valid(pp, def_bits) { row, v =>
+            out.append_n(row - next, false)
+            out.append((pay[v >> 3] >> (v & 7).to_u8()) & 1 == 1)
+            next = row + 1
+        }
+    } else if pp.encoding == .Rle {
+        if pp.non_null > 0 {
+            let pos: u64 = 0
+            let .Some(runs) = read_len_prefixed(pay, mut pos) else { fail .Truncated }
+            let _ = decode_rle_u32(runs, 1, pp.non_null, mut codes)?
+        }
+        for_each_valid(pp, def_bits) { row, v =>
+            out.append_n(row - next, false)
+            out.append(codes[v] == 1)
+            next = row + 1
+        }
+    } else {
+        fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+    }
+    out.append_n(pp.num_values - next, false)
+}
+
+priv fn append_bytes_page(
+    pp: PreparedPage,
+    pay: [u8],
+    dict_len: Option<u64>,
+    def_bits: [u64],
+    dict_data: [u8],
+    dict_off: [u64],
+    mut codes: Vec<u32>,
+    mut data: Vec<u8>,
+    mut offsets: Vec<u8>,
+) fails { Error } {
+    offsets.reserve(pp.num_values * 4)
+    let next: u64 = 0
+    if pp.encoding == .Plain {
+        let pos: u64 = 0
+        for_each_valid(pp, def_bits) { row, _ =>
+            for _ in next..row { offsets.push_u32_le(data.len().to_u32()) }
+            let .Some(value) = read_len_prefixed(pay, mut pos) else { fail Error.Truncated }
+            push_value(mut data, mut offsets, value)?
+            next = row + 1
+        }
+    } else if pp.encoding == .PlainDictionary || pp.encoding == .RleDictionary {
+        if pp.non_null > 0 {
+            if dict_len is .None { fail .InvalidDictionary }
+            decode_dict_codes(pay, pp.non_null, mut codes)?
+        }
+        let n = dict_len ?? 0
+        for_each_valid(pp, def_bits) { row, v =>
+            for _ in next..row { offsets.push_u32_le(data.len().to_u32()) }
+            let code = codes[v].to_u64()
+            if code >= n { fail Error.InvalidDictionary }
+            push_value(mut data, mut offsets, dict_data[dict_off[code]..dict_off[code + 1]])?
+            next = row + 1
+        }
+    } else {
+        fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+    }
+    for _ in next..pp.num_values { offsets.push_u32_le(data.len().to_u32()) }
+}

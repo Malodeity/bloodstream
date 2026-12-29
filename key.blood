@@ -1,0 +1,195 @@
+/// Key columns shared by sort, group-by and join, and the hash table over them.
+namespace marrow
+
+priv const SIGN: u64 = 0x8000_0000_0000_0000
+priv const NAN_ORDINAL: u64 = std.u64.MAX
+
+/// A column prepared for comparing and hashing rows.
+///
+/// Numbers, booleans, dates and times become `u64` ordinals that sort and compare equal exactly
+/// as the values do: `-0.0` equals `0.0`, and every NaN is equal and sorts last. Strings and
+/// binary compare byte by byte. Owns its data, because a view can't leave a matched enum payload.
+priv struct KeyColumn {
+    priv ords: Vec<u64>,
+    /// For strings and binary: value `i` is `data[ends[i]..ends[i + 1]]`. Empty otherwise.
+    priv ends: Vec<u64>,
+    priv data: Vec<u8>,
+    priv nulls: arrow.NullBuffer,
+    priv is_float: bool = false,
+}
+
+priv fn key_column(a: arrow.Array, name: str) -> KeyColumn fails { Error } {
+    match a {
+        .Boolean(x) => {
+            let ords: Vec<u64> = Vec.with_capacity(x.len())
+            for i in 0..x.len() { ords.push(if x.value(i) { 1 } else { 0 }) }
+            KeyColumn { ords: move ords, ends: [], data: [], nulls: x.nulls_view().to_owned() }
+        }
+        .Primitive(x) => {
+            let .Some(ords) = ordinals(x) else {
+                fail .UnsupportedType { column: name.clone() }
+            }
+            KeyColumn {
+                ords: move ords,
+                ends: [],
+                data: [],
+                nulls: x.nulls_view().to_owned(),
+                is_float: x.data_type() is .Float32 | .Float64,
+            }
+        }
+        .Binary(x) => {
+            let ends: Vec<u64> = Vec.with_capacity(x.len() + 1)
+            let data: Vec<u8> = []
+            ends.push(0)
+            for i in 0..x.len() {
+                if x.is_valid(i) { data.push_bytes(x.bytes_at(i)) }
+                ends.push(data.len())
+            }
+            KeyColumn { ords: [], ends: move ends, data: move data, nulls: x.nulls_view().to_owned() }
+        }
+        _ => fail .UnsupportedType { column: name.clone() },
+    }
+}
+
+/// `None` for 128-bit decimals.
+priv fn ordinals(a: arrow.PrimitiveArray) -> Option<Vec<u64>> {
+    let n = a.len()
+    let src = a.raw_values()
+    let width = a.byte_width()
+    if width > 8 { return .None }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let dt = a.data_type()
+    if dt is .Float64 {
+        for i in 0..n { out.push(float_ordinal(std.f64.from_bits(std.bytes.load_u64_le(src, i * 8)))) }
+    } else if dt is .Float32 {
+        for i in 0..n { out.push(float_ordinal(std.f32.from_bits(std.bytes.load_u32_le(src, i * 4)).to_f64())) }
+    } else if dt is .UInt8 {
+        for i in 0..n { out.push(src[i].to_u64()) }
+    } else if dt is .UInt16 {
+        for i in 0..n { out.push(std.bytes.load_u16_le(src, i * 2).to_u64()) }
+    } else if dt is .UInt32 {
+        for i in 0..n { out.push(std.bytes.load_u32_le(src, i * 4).to_u64()) }
+    } else if dt is .UInt64 {
+        for i in 0..n { out.push(std.bytes.load_u64_le(src, i * 8)) }
+    } else if width == 1 {
+        for i in 0..n { out.push(signed_ordinal(src[i].to_i8().to_i64())) }
+    } else if width == 2 {
+        for i in 0..n { out.push(signed_ordinal(std.bytes.load_u16_le(src, i * 2).to_i16().to_i64())) }
+    } else if width == 4 {
+        for i in 0..n { out.push(signed_ordinal(std.bytes.load_i32_le(src, i * 4).to_i64())) }
+    } else {
+        for i in 0..n { out.push(signed_ordinal(std.bytes.load_i64_le(src, i * 8))) }
+    }
+    .Some(move out)
+}
+
+@inline(always)
+priv fn signed_ordinal(v: i64) -> u64 { v.to_u64() ^ SIGN }
+
+@inline(always)
+priv fn float_ordinal(v: f64) -> u64 {
+    if std.f64.is_nan(v) { return NAN_ORDINAL }
+    if v == 0.0 { return SIGN }
+    let bits = v.to_bits()
+    if bits & SIGN != 0 { bits ^ std.u64.MAX } else { bits | SIGN }
+}
+
+@inline(always)
+priv fn is_bytes(k: KeyColumn) -> bool { k.ends.len() > 0 }
+
+@inline(always)
+priv fn bytes_of(k: KeyColumn, i: u64) -> [u8] from { k } { k.data[k.ends[i]..k.ends[i + 1]] }
+
+/// Order two non-null values.
+@inline(always)
+priv fn key_cmp(k: KeyColumn, i: u64, j: u64) -> Ordering {
+    if is_bytes(k) { return std.bytes.cmp(bytes_of(k, i), bytes_of(k, j)) }
+    let a = k.ords[i]
+    let b = k.ords[j]
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Whether row `i` of `a` equals row `j` of `b`, with null equal to null.
+priv fn rows_equal(a: [KeyColumn], i: u64, b: [KeyColumn], j: u64) -> bool {
+    for c in 0..a.len() {
+        let valid = a[c].nulls.is_valid(i)
+        if valid != b[c].nulls.is_valid(j) { return false }
+        if !valid { continue }
+        let same = if is_bytes(a[c]) { bytes_of(a[c], i).eq(bytes_of(b[c], j)) }
+        else { a[c].ords[i] == b[c].ords[j] }
+        if !same { return false }
+    }
+    true
+}
+
+// ponytail: fixed seed, so crafted keys can force collisions. Seed it per call if inputs are hostile.
+@overflow(wrap)
+priv fn hash_row(keys: [KeyColumn], i: u64) -> u64 {
+    let h: u64 = 0x9e37_79b9_7f4a_7c15
+    for c in 0..keys.len() {
+        let x: u64 = if !keys[c].nulls.is_valid(i) {
+            0x5bd1_e995_7b7d_159d
+        } else if is_bytes(keys[c]) {
+            std.hash.wyhash(bytes_of(keys[c], i), 0)
+        } else {
+            keys[c].ords[i]
+        }
+        h = (h ^ x) * 0xff51_afd7_ed55_8ccd
+        h = h ^ (h >> 32)
+    }
+    h
+}
+
+priv fn has_null(keys: [KeyColumn], i: u64) -> bool {
+    for c in 0..keys.len() {
+        if !keys[c].nulls.is_valid(i) { return true }
+    }
+    false
+}
+
+/// Open-addressing table that numbers distinct keys in the order they first appear.
+priv struct GroupTable {
+    /// Group number plus one, or zero when free. The length is a power of two.
+    priv slots: Vec<u64>,
+    priv hashes: Vec<u64>,
+    /// The first row seen for each group, which stands for its key.
+    priv first_row: Vec<u64>,
+}
+
+priv fn new_table() -> GroupTable {
+    GroupTable { slots: Vec.filled(64, 0), hashes: [], first_row: [] }
+}
+
+/// The group whose key equals row `row` of `probe`, where `own` holds the table's keys.
+priv fn find_group(t: GroupTable, own: [KeyColumn], probe: [KeyColumn], row: u64, h: u64) -> Option<u64> {
+    let mask = t.slots.len() - 1
+    let at = h & mask
+    while t.slots[at] != 0 {
+        let g = t.slots[at] - 1
+        if t.hashes[g] == h && rows_equal(own, t.first_row[g], probe, row) { return .Some(g) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+/// The group of row `row`, added if new.
+priv fn insert_group(mut t: GroupTable, keys: [KeyColumn], row: u64) -> u64 {
+    let h = hash_row(keys, row)
+    if find_group(t, keys, keys, row, h) is .Some(g) { return g }
+    let g = t.first_row.len()
+    t.first_row.push(row)
+    t.hashes.push(h)
+    if (g + 1) * 2 > t.slots.len() {
+        t.slots = Vec.filled(t.slots.len() * 2, 0)
+        for k in 0..g { place_group(mut t, k) }
+    }
+    place_group(mut t, g)
+    g
+}
+
+priv fn place_group(mut t: GroupTable, g: u64) {
+    let mask = t.slots.len() - 1
+    let at = t.hashes[g] & mask
+    while t.slots[at] != 0 { at = (at + 1) & mask }
+    t.slots[at] = g + 1
+}

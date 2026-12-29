@@ -1,0 +1,95 @@
+/// Hash joins.
+namespace marrow
+
+@derive(Copy, Eq, Show)
+pub enum JoinKind {
+    /// Only rows with a match on both sides.
+    Inner,
+    /// Every left row, with nulls where the right side has no match.
+    Left,
+}
+
+/// Join two batches where the `left_on` columns equal the `right_on` columns, pairwise.
+///
+/// Key columns must have the same types. Null keys never match. The result has every left column,
+/// then the right columns that aren't keys; a right column whose name is taken gets `_right` added.
+/// Rows follow the left batch's order, and matches for one left row follow the right batch's order.
+/// Put the smaller batch on the right: it's the side that gets hashed.
+pub fn join(
+    left: arrow.RecordBatch,
+    right: arrow.RecordBatch,
+    left_on: [str],
+    right_on: [str],
+    kind: JoinKind,
+) -> arrow.RecordBatch fails { Error, arrow.Error } {
+    if left_on.len() == 0 || left_on.len() != right_on.len() { fail Error.KeyMismatch }
+    let lk: Vec<KeyColumn> = []
+    let rk: Vec<KeyColumn> = []
+    let right_keys: Vec<u64> = []
+    for i in 0..left_on.len() {
+        let l = column_index(left, left_on[i])?
+        let r = column_index(right, right_on[i])?
+        if left.column(l).data_type() != right.column(r).data_type() { fail Error.KeyMismatch }
+        lk.push(key_column(left.column(l), left_on[i])?)
+        rk.push(key_column(right.column(r), right_on[i])?)
+        right_keys.push(r)
+    }
+
+    // Rows with equal keys form a linked list: `head` by group, `next` by row.
+    let table = new_table()
+    let head: Vec<u64> = []
+    let tail: Vec<u64> = []
+    let next: Vec<u64> = Vec.filled(right.num_rows(), NO_ROW)
+    for r in 0..right.num_rows() {
+        if has_null(rk, r) { continue }
+        let g = insert_group(mut table, rk, r)
+        if g == head.len() {
+            head.push(r)
+            tail.push(r)
+        } else {
+            next[tail[g]] = r
+            tail[g] = r
+        }
+    }
+
+    let left_rows: Vec<u64> = []
+    let right_rows: Vec<u64> = []
+    for l in 0..left.num_rows() {
+        let r: u64 = NO_ROW
+        if !has_null(lk, l) {
+            if find_group(table, rk, lk, l, hash_row(lk, l)) is .Some(g) { r = head[g] }
+        }
+        if r == NO_ROW && kind is .Left {
+            left_rows.push(l)
+            right_rows.push(NO_ROW)
+        }
+        while r != NO_ROW {
+            left_rows.push(l)
+            right_rows.push(r)
+            r = next[r]
+        }
+    }
+
+    let fields: Vec<arrow.Field> = []
+    let cols: Vec<arrow.Array> = []
+    for i in 0..left.num_columns() {
+        fields.push(left.schema().fields[i].clone())
+        cols.push(gather(left.column(i), left_rows)?)
+    }
+    for i in 0..right.num_columns() {
+        if right_keys.contains(i) { continue }
+        let f = right.schema().fields[i].clone()
+        while name_taken(fields, f.name) { f.name.push("_right") }
+        if kind is .Left { f.nullable = true }
+        fields.push(move f)
+        cols.push(gather(right.column(i), right_rows)?)
+    }
+    arrow.RecordBatch.with_row_count(arrow.Schema.new(move fields), move cols, left_rows.len())?
+}
+
+priv fn name_taken(fields: [arrow.Field], name: str) -> bool {
+    for i in 0..fields.len() {
+        if fields[i].name == name { return true }
+    }
+    false
+}
