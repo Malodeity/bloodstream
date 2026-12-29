@@ -13,6 +13,13 @@ pub enum Error {
     FilterMismatch { column: str },
     /// Batches passed to [[concat]] have different columns.
     SchemaMismatch,
+    /// The text isn't CSV at this byte: a quote in an odd place, a row with more or fewer cells than
+    /// the first, or bytes that aren't UTF-8.
+    InvalidCsv { offset: u64 },
+    /// The text isn't JSON objects at, or soon after, this byte.
+    InvalidJson { offset: u64 },
+    /// A value isn't of the type that was asked for.
+    InvalidValue { column: str },
     /// An integer `Sum` doesn't fit in 64 bits.
     Overflow,
 }

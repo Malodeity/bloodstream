@@ -72,24 +72,10 @@ pub fn write_parquet(b: arrow.RecordBatch, options: WriteOptions = WriteOptions 
 
     let footer: Vec<u8> = []
     parquet.encode_footer(mut footer, schema, n.to_i64(), groups)
-    let out: Vec<u8> = Vec.filled(at, 0)
-    let _ = std.slice.copy_bytes(mut out[0..4], "PAR1")
-    std.tasks.par_for_chunks_mut(mut out.slice_mut(4, at), BLOCK) { k, mut dst =>
-        let from = 4 + k * BLOCK
-        let to = from + dst.len()
-        let c = first_above(starts, from) - 1
-        let done = from
-        while done < to {
-            let stop = std.num.min(starts[c] + chunks[c].bytes.len(), to)
-            if stop > done {
-                let _ = std.slice.copy_bytes(mut dst[done - from..stop - from], chunks[c].bytes[done - starts[c]..stop - starts[c]])
-                done = stop
-            }
-            c += 1
-        }
-    }
-    out.push_bytes(footer)
-    out
+    let pieces: Vec<Vec<u8>> = []
+    for c in move chunks { pieces.push(c.bytes) }
+    pieces.push(move footer)
+    join_text("PAR1", pieces)
 }
 
 /// A Parquet column to write, and how to get to it.

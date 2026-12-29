@@ -1,0 +1,414 @@
+/// Reads and writes JSON.
+namespace bloodstream
+
+/// Read a file of JSON objects as record batches: one object after another, as in newline-delimited
+/// JSON, or a single array of them. Every object is a row and every key a column. An empty `columns`
+/// reads them all.
+///
+/// Columns are `Boolean`, `Int64`, `Float64`, `Utf8`, lists and structs. Strings that are all dates
+/// or times become `Date32` or `Timestamp` in microseconds. A missing key is null, and if an object
+/// repeats one, the first counts. Values of different kinds end up as text: strings as they are and
+/// anything else as JSON.
+pub fn read_json(file: [u8], columns: [str] = []) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let start: u64 = if file.len() >= 3 && file[0] == 0xef && file[1] == 0xbb && file[2] == 0xbf { 3 } else { 0 }
+    let first = std.json.skip_ws(file, start)
+    let pieces = if first < file.len() && file[first] == '[' { cut_values(file, first, true)? } else { cut_lines(file, start) }
+
+    // Guess the types from a sample, and look at everything if that turns out wrong.
+    let root: Shape = sample_shape(file, pieces) ?? look_at_all(file, pieces) ?? {
+        // Objects that don't have a line of their own.
+        pieces = cut_values(file, start, false)?
+        look_at_all(file, pieces) ?? { fail Error.InvalidJson { offset: start } }
+    }
+    let known = true
+    for c in columns { known = known && root.names.contains(c) }
+    let done: Vec<Option<Rows>> = if known { parse_all(file, pieces, struct_fields(root, columns, .Null), columns.len() > 0) } else { [.None] }
+    let ok = true
+    for d in done { ok = ok && d is .Some(_) }
+    if !ok {
+        root = look_at_all(file, pieces) ?? {
+            pieces = cut_values(file, start, false)?
+            look_at_all(file, pieces) ?? { fail Error.InvalidJson { offset: start } }
+        }
+        for c in columns { if !root.names.contains(c) { fail Error.ColumnNotFound { name: c.clone() } } }
+        done = parse_all(file, pieces, struct_fields(root, columns, .Utf8), columns.len() > 0)
+    }
+
+    let out: Vec<arrow.RecordBatch> = []
+    // Columns that are always null were read as such, but are text.
+    let schema = arrow.Schema.new(struct_fields(root, columns, .Utf8))
+    let k: u64 = 0
+    for d in move done {
+        let Rows { count, cols } = d ?? { fail Error.InvalidJson { offset: pieces[k][0].0 } }
+        k += 1
+        if count > 0 { out.push(arrow.RecordBatch.with_row_count(schema.clone(), move cols, count)?) }
+    }
+    if out.is_empty() { out.push(arrow.RecordBatch.new_empty(move schema)?) }
+    out
+}
+
+/// Encode `b` as newline-delimited JSON, an object for each row.
+///
+/// Dates and times are strings, decimals are numbers with all their digits, and NaN and infinities
+/// are null. Binary columns fail with `UnsupportedType`.
+pub fn write_json(b: arrow.RecordBatch) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    if b.num_columns() == 0 { return [] }
+    rows_text(b, json_heads(b.schema().fields), "}\n", .Json, [])?
+}
+
+/// Pieces of whole lines.
+priv fn cut_lines(data: [u8], start: u64) -> Vec<Vec<(u64, u64)>> {
+    let out: Vec<Vec<(u64, u64)>> = []
+    let from = start
+    while from < data.len() {
+        let to = data.len()
+        if from + PIECE < data.len() { to = std.num.min(std.bytes.find_byte(data, from + PIECE, data.len(), '\n') + 1, data.len()) }
+        out.push([(from, to)])
+        from = to
+    }
+    out
+}
+
+/// Pieces of whole values, which are in an array or simply follow each other.
+// ponytail: one core has to find them. Guess where objects start and check that if big arrays matter.
+priv fn cut_values(data: [u8], start: u64, in_array: bool) -> Vec<Vec<(u64, u64)>> fails { Error } {
+    let out: Vec<Vec<(u64, u64)>> = []
+    let some: Vec<(u64, u64)> = []
+    let size: u64 = 0
+    let p = std.json.Pull.new(data[start..data.len()])
+    if in_array { p.enter_array() catch { e => fail Error.InvalidJson { offset: start + e.at } } }
+    loop {
+        let next = if in_array { p.next_elem_kind() catch { e => fail Error.InvalidJson { offset: start + e.at } } }
+            else { p.next_doc() catch { e => fail Error.InvalidJson { offset: start + e.at } } }
+        if next is .None { break }
+        let from = p.offset()
+        p.skip_value() catch { e => fail Error.InvalidJson { offset: start + e.at } }
+        some.push((start + from, start + p.offset()))
+        size += p.offset() - from
+        if size >= PIECE {
+            out.push(std.mem.take(mut some))
+            size = 0
+        }
+    }
+    if in_array && !p.at_end() { fail Error.InvalidJson { offset: start + p.offset() } }
+    if !some.is_empty() { out.push(move some) }
+    out
+}
+
+/// Go to the next row, which may be in the next span.
+@inline
+priv fn next_row(mut p: std.json.Pull, data: [u8], spans: [(u64, u64)], mut at: u64) -> bool fails { std.json.Bad } {
+    loop {
+        let kind = p.next_doc()?
+        if kind is .Some(_) { return true }
+        if at == spans.len() { return false }
+        p = std.json.Pull.new(data[spans[at].0..spans[at].1])
+        at += 1
+    }
+}
+
+priv const SAW_BOOL: u8 = 1
+priv const SAW_INT: u8 = 2
+priv const SAW_FLOAT: u8 = 4
+priv const SAW_TEXT: u8 = 8
+priv const SAW_OBJECT: u8 = 16
+priv const SAW_LIST: u8 = 32
+
+/// What the values in some place look like.
+priv struct Shape {
+    priv seen: u8 = 0,
+    /// What all the strings could be read as.
+    priv fits: u8 = 56,
+    priv names: Vec<str> = [],
+    /// One for each name.
+    priv members: Vec<Shape> = [],
+    /// At most one, for what lists hold.
+    priv items: Vec<Shape> = [],
+}
+
+/// Take a value into account.
+priv fn look(mut p: std.json.Pull, mut s: Shape, mut scratch: std.bytes.Bytes) fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => p.read_null()?,
+        .Bool => {
+            let _ = p.read_bool()?
+            s.seen |= SAW_BOOL
+        }
+        .Number => s.seen |= if parse_int(p.read_raw()?) is .Some(_) { SAW_INT } else { SAW_FLOAT },
+        .Str => {
+            let v = p.read_str_raw()?
+            s.seen |= SAW_TEXT
+            if s.fits != 0 { s.fits &= fits_of(v) }
+        }
+        .Array => {
+            s.seen |= SAW_LIST
+            if s.items.is_empty() { s.items.push(Shape {}) }
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { look(mut p, mut s.items[0], mut scratch)? }
+        }
+        .Object => {
+            s.seen |= SAW_OBJECT
+            p.enter_object()?
+            let hint: u64 = 0
+            loop {
+                let k = if p.next_field_key_bytes(mut scratch)? is .Some(key) { member_at(s.names, key, hint) ?? {
+                    s.names.push(std.bytes.to_str(key) catch { _ => "" })
+                    s.members.push(Shape {})
+                    s.names.len() - 1
+                } } else { break }
+                look(mut p, mut s.members[k], mut scratch)?
+                hint = k + 1
+            }
+        }
+    }
+}
+
+/// Which name a key is. `hint` is the likely one, as objects tend to have their keys in one order.
+// ponytail: looks through all names if the hint is wrong. Needs a map if objects have thousands of keys.
+@inline
+priv fn member_at(names: [str], key: [u8], hint: u64) -> Option<u64> {
+    if hint < names.len() {
+        let name: [u8] = names[hint]
+        if name == key { return .Some(hint) }
+    }
+    for i in 0..names.len() {
+        let name: [u8] = names[i]
+        if name == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn blend(mut a: Shape, b: Shape) {
+    a.seen |= b.seen
+    a.fits &= b.fits
+    for i in 0..b.names.len() {
+        let k = a.names.index_of(b.names[i]) ?? {
+            a.names.push(b.names[i].clone())
+            a.members.push(Shape {})
+            a.names.len() - 1
+        }
+        blend(mut a.members[k], b.members[i])
+    }
+    for i in 0..b.items.len() {
+        if a.items.is_empty() { a.items.push(Shape {}) }
+        blend(mut a.items[0], b.items[i])
+    }
+}
+
+/// The shape of up to `limit` rows. `None` if something isn't an object.
+priv fn look_at(data: [u8], spans: [(u64, u64)], limit: u64) -> Option<Shape> {
+    let root = Shape {}
+    let p = std.json.Pull.new([])
+    let at: u64 = 0
+    let scratch = std.bytes.Bytes.new()
+    for _ in 0..limit {
+        let more: Option<bool> = try next_row(mut p, data, spans, mut at)
+        if !(more?) { break }
+        let seen: Option<()> = try look(mut p, mut root, mut scratch)
+        let _ = seen?
+    }
+    if root.seen & ~SAW_OBJECT != 0 { return .None }
+    .Some(move root)
+}
+
+/// The shape of a thousand rows at the start and a few from all over.
+priv fn sample_shape(data: [u8], pieces: [Vec<(u64, u64)>]) -> Option<Shape> {
+    let root = Shape {}
+    let k: u64 = 0
+    while k < pieces.len() {
+        blend(mut root, look_at(data, pieces[k], if k == 0 { 1000 } else { 60 })?)
+        k += pieces.len() / 16 + 1
+    }
+    .Some(move root)
+}
+
+priv fn look_at_all(data: [u8], pieces: [Vec<(u64, u64)>]) -> Option<Shape> needs { std.tasks.Tasks } {
+    let root = Shape {}
+    let shapes = std.tasks.par_map_dynamic(pieces, 1) { spans => look_at(data, spans, std.u64.MAX) }
+    for s in shapes { blend(mut root, s?) }
+    .Some(move root)
+}
+
+/// The type for a shape. `unknown` is for one with only nulls.
+priv fn shape_type(s: Shape, unknown: arrow.DataType) -> arrow.DataType {
+    match s.seen {
+        0 => unknown.clone(),
+        SAW_BOOL => .Boolean,
+        SAW_INT => .Int64,
+        SAW_FLOAT | 6 => .Float64,
+        SAW_TEXT => type_that_fits(s.fits),
+        SAW_LIST => .List { item: Box.new(arrow.Field.new("item", shape_type(s.items[0], unknown), true)) },
+        SAW_OBJECT => if s.names.is_empty() { .Utf8 } else { .Struct { fields: struct_fields(s, [], unknown) } },
+        _ => .Utf8,
+    }
+}
+
+priv fn struct_fields(s: Shape, columns: [str], unknown: arrow.DataType) -> Vec<arrow.Field> {
+    let out: Vec<arrow.Field> = []
+    if columns.len() == 0 { for i in 0..s.names.len() { out.push(arrow.Field.new(s.names[i], shape_type(s.members[i], unknown), true)) } }
+    for c in columns {
+        let i = s.names.index_of(c) ?? { continue }
+        out.push(arrow.Field.new(c, shape_type(s.members[i], unknown), true))
+    }
+    out
+}
+
+/// A column that's being read.
+priv struct Growing {
+    priv dt: arrow.DataType,
+    priv ok: Vec<bool>,
+    /// Values of fixed width, or the bytes of strings.
+    priv data: Vec<u8>,
+    /// Where each string or list ends.
+    priv ends: Vec<u32>,
+    priv names: Vec<str>,
+    /// A struct's members, or what a list holds.
+    priv kids: Vec<Growing>,
+}
+
+priv fn growing(dt: arrow.DataType) -> Growing {
+    let g = Growing { dt: dt.clone(), ok: [], data: [], ends: [], names: [], kids: [] }
+    match dt {
+        .Struct { fields } => for f in fields {
+            g.names.push(f.name.clone())
+            g.kids.push(growing(f.data_type))
+        }
+        .List { item } => g.kids.push(growing(item.get().data_type)),
+        _ => {}
+    }
+    g
+}
+
+priv fn add_null(mut g: Growing) {
+    g.ok.push(false)
+    match g.dt {
+        .Struct { .. } => for i in 0..g.kids.len() { add_null(mut g.kids[i]) }
+        .List { .. } => g.ends.push(g.kids[0].ok.len().to_u32()),
+        .Utf8 => g.ends.push(g.data.len().to_u32()),
+        .Boolean => g.data.push_byte(0),
+        .Date32 => g.data.push_u32_le(0),
+        .Null => {}
+        _ => g.data.push_u64_le(0),
+    }
+}
+
+/// Read a value into a column. `false`, or a failure, if it's not of the column's type.
+priv fn add_value(mut p: std.json.Pull, mut g: Growing, some_only: bool, mut scratch: std.bytes.Bytes) -> bool fails { std.json.Bad } {
+    let kind = p.peek_kind()?
+    if kind is .Null {
+        p.read_null()?
+        add_null(mut g)
+        return true
+    }
+    match g.dt {
+        .Int64 => g.data.push_u64_le(p.read_i64()?.to_u64()),
+        .Float64 => g.data.push_u64_le(p.read_f64()?.to_bits()),
+        .Boolean => g.data.push_byte(if p.read_bool()? { 1 } else { 0 }),
+        .Utf8 => {
+            if kind is .Str { g.data.push_bytes(p.read_str_bytes(mut scratch)?) } else { g.data.push_bytes(p.read_raw()?) }
+            g.ends.push(g.data.len().to_u32())
+        }
+        .Date32 => g.data.push_u32_le((parse_date(p.read_str_raw()?) ?? { return false }).to_i32().to_u32()),
+        .Timestamp { timezone, .. } => {
+            let (x, zoned) = parse_moment(p.read_str_raw()?) ?? { return false }
+            if zoned != (timezone is .Some(_)) { return false }
+            g.data.push_u64_le(x.to_u64())
+        }
+        .List { .. } => {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { if !add_value(mut p, mut g.kids[0], false, mut scratch)? { return false } }
+            g.ends.push(g.kids[0].ok.len().to_u32())
+        }
+        .Struct { .. } => {
+            let row = g.ok.len()
+            let hint: u64 = 0
+            p.enter_object()?
+            loop {
+                let found = if p.next_field_key_bytes(mut scratch)? is .Some(key) { member_at(g.names, key, hint) } else { break }
+                let k = found ?? {
+                    if !some_only { return false }
+                    p.skip_value()?
+                    continue
+                }
+                hint = k + 1
+                if g.kids[k].ok.len() > row { p.skip_value()? }
+                else if !add_value(mut p, mut g.kids[k], false, mut scratch)? { return false }
+            }
+            for i in 0..g.kids.len() { if g.kids[i].ok.len() == row { add_null(mut g.kids[i]) } }
+        }
+        _ => return false,
+    }
+    g.ok.push(true)
+    true
+}
+
+/// Turn what was read into an Arrow array.
+priv fn grown(move g: Growing) -> arrow.Array fails { arrow.Error } {
+    let Growing { dt, ok, data, ends, kids, .. } = g
+    let n = ok.len()
+    let nulls = nulls_from(ok)
+    let offsets: Vec<u8> = Vec.with_capacity(ends.len() * 4 + 4)
+    offsets.push_u32_le(0)
+    for e in ends { offsets.push_u32_le(e) }
+    match dt {
+        // A column with only nulls is text in the end.
+        .Null => arrow.Array.Binary(arrow.BinaryArray.from_parts(.Utf8, buffer_of(Vec.filled(n * 4 + 4, 0)), buffer_of([]), arrow.NullBuffer.new_null(n), 0, n)?),
+        .Utf8 => arrow.Array.Binary(arrow.BinaryArray.from_parts(.Utf8, buffer_of(move offsets), buffer_of(move data), move nulls, 0, n)?),
+        .Boolean => {
+            let bits = arrow.BitmapBuilder.with_capacity(n)
+            for b in data { bits.append(b == 1) }
+            arrow.Array.Boolean(arrow.BooleanArray.from_parts(bits.finish_buffer(), move nulls, 0, n)?)
+        }
+        .Struct { fields } => {
+            let cols: Vec<arrow.Array> = []
+            for k in move kids { cols.push(grown(k)?) }
+            let own: Vec<arrow.Field> = []
+            for i in 0..fields.len() { own.push(arrow.Field.new(fields[i].name, cols[i].data_type(), true)) }
+            arrow.Array.Struct(arrow.StructArray.from_parts(move own, move cols, move nulls, n)?)
+        }
+        .List { item } => {
+            let kid = kids.pop() ?? { fail arrow.Error.SizeLimit }
+            let values = grown(move kid)?
+            let field = arrow.Field.new(item.get().name, values.data_type(), true)
+            arrow.Array.List(arrow.ListArray.from_parts(move field, false, buffer_of(move offsets), move values, move nulls, 0, n)?)
+        }
+        _ => arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(dt.clone(), buffer_of(move data), move nulls, 0, n)?),
+    }
+}
+
+/// Columns read from one piece.
+priv struct Rows {
+    priv count: u64,
+    priv cols: Vec<arrow.Array>,
+}
+
+/// Read every piece as rows with these fields. `None` for one with anything else in it, except that
+/// other keys are left out if `some_only` is set.
+priv fn parse_all(
+    data: [u8], pieces: [Vec<(u64, u64)>], fields: Vec<arrow.Field>, some_only: bool,
+) -> Vec<Option<Rows>> needs { std.tasks.Tasks } {
+    let dt: arrow.DataType = .Struct { fields: fields.clone() }
+    std.tasks.par_map_dynamic(pieces, 1) { spans =>
+        let got: Option<Option<Rows>> = try parse_rows(data, spans, dt, some_only)
+        got ?? .None
+    }
+}
+
+priv fn parse_rows(data: [u8], spans: [(u64, u64)], dt: arrow.DataType, some_only: bool) -> Option<Rows> fails { std.json.Bad } {
+    let root = growing(dt)
+    let p = std.json.Pull.new([])
+    let at: u64 = 0
+    let scratch = std.bytes.Bytes.new()
+    while next_row(mut p, data, spans, mut at)? {
+        if !(p.peek_kind()? is .Object) || !add_value(mut p, mut root, some_only, mut scratch)? { return .None }
+        // Offsets have 32 bits.
+        if p.offset() > std.i32.MAX.to_u64() { return .None }
+    }
+    let count = root.ok.len()
+    let cols: Vec<arrow.Array> = []
+    for k in move root.kids {
+        let a: Option<arrow.Array> = try grown(k)
+        cols.push(a?)
+    }
+    .Some(Rows { count, cols: move cols })
+}

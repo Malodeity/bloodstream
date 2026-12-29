@@ -1,0 +1,719 @@
+/// Turning text into column values and column values into text, for CSV and JSON.
+namespace bloodstream
+
+/// Kinds of value that a piece of text can be read as.
+priv const FITS_BOOL: u8 = 1
+priv const FITS_INT: u8 = 2
+priv const FITS_FLOAT: u8 = 4
+priv const FITS_DATE: u8 = 8
+priv const FITS_TIME: u8 = 16
+priv const FITS_ZONED: u8 = 32
+priv const FITS_ALL: u8 = 63
+
+priv const MICROS_PER_DAY: i64 = 86_400_000_000
+
+/// Everything that `v` could be, besides text.
+priv fn fits_of(v: [u8]) -> u8 {
+    if v.len() == 0 { return 0 }
+    let c = v[0]
+    if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' {
+        if parse_int(v) is .Some(_) { return FITS_INT | FITS_FLOAT }
+        if parse_date(v) is .Some(_) { return FITS_DATE | FITS_TIME }
+        if parse_moment(v) is .Some((_, zoned)) { return if zoned { FITS_ZONED } else { FITS_TIME } }
+    } else if parse_bool(v) is .Some(_) { return FITS_BOOL }
+    let x: Option<f64> = try std.num.parse_f64_bytes(v)
+    if x is .Some(_) { FITS_FLOAT } else { 0 }
+}
+
+/// The narrowest type that holds everything seen.
+priv fn type_that_fits(fits: u8) -> arrow.DataType {
+    if fits & FITS_BOOL != 0 { .Boolean }
+    else if fits & FITS_INT != 0 { .Int64 }
+    else if fits & FITS_FLOAT != 0 { .Float64 }
+    else if fits & FITS_DATE != 0 { .Date32 }
+    else if fits & FITS_TIME != 0 { .Timestamp { unit: .Microsecond, timezone: .None } }
+    else if fits & FITS_ZONED != 0 { .Timestamp { unit: .Microsecond, timezone: .Some("UTC") } }
+    else { .Utf8 }
+}
+
+@inline
+priv fn parse_int(v: [u8]) -> Option<i64> {
+    .Some(std.num.parse_i64_bytes(v) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+}
+
+/// `true` or `false`, in any case.
+priv fn parse_bool(v: [u8]) -> Option<bool> {
+    if v.len() == 4 && std.bytes.load_u32_le(v, 0) | 0x2020_2020 == 0x6575_7274 { return .Some(true) }
+    if v.len() == 5 && std.bytes.load_u32_le(v, 0) | 0x2020_2020 == 0x736c_6166 && v[4] | 32 == 'e' { return .Some(false) }
+    .None
+}
+
+/// Two digits at `at`, or 100 or more if they aren't.
+@inline(always)
+@overflow(wrap)
+priv fn two_digits(v: [u8], at: u64) -> u64 {
+    let (a, b) = (v[at] - 48, v[at + 1] - 48)
+    if a > 9 || b > 9 { 100 } else { a.to_u64() * 10 + b.to_u64() }
+}
+
+/// The day number of the `YYYY-MM-DD` that `v` is.
+@inline
+priv fn parse_date(v: [u8]) -> Option<i64> { if v.len() == 10 { leading_date(v) } else { .None } }
+
+@inline
+@overflow(wrap)
+priv fn leading_date(v: [u8]) -> Option<i64> {
+    if v.len() < 10 || v[4] != '-' || v[7] != '-' { return .None }
+    let (a, b, m, d) = (two_digits(v, 0), two_digits(v, 2), two_digits(v, 5), two_digits(v, 8))
+    if a > 99 || b > 99 || m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    let y = a * 100 + b
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+    if d > 28 && d > (if m == 2 { if leap { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }) { return .None }
+    // Years start in March, so that a leap day comes last.
+    let z = y + 400 - if m <= 2 { 1 } else { 0 }
+    let n = if m <= 2 { m + 12 } else { m }
+    .Some((z * 1461 / 4 - z / 100 + z / 400 + (n * 979 - 2919) / 32 + d).to_i64() - 865_566)
+}
+
+/// Microseconds since 1970 for `YYYY-MM-DD[ T]HH:MM[:SS[.ffffff]]`, and whether a time zone (`Z`,
+/// `+HH`, `+HHMM` or `+HH:MM`) follows, which is then taken into account.
+@overflow(wrap)
+priv fn parse_moment(v: [u8]) -> Option<(i64, bool)> {
+    let n = v.len()
+    if n == 10 { return .Some((parse_date(v)? * MICROS_PER_DAY, false)) }
+    if n < 16 || (v[10] != ' ' && v[10] != 'T') || v[13] != ':' { return .None }
+    let day = leading_date(v)?
+    let (h, m) = (two_digits(v, 11), two_digits(v, 14))
+    let s: u64 = 0
+    let micros: u64 = 0
+    let i: u64 = 16
+    if i + 3 <= n && v[i] == ':' {
+        s = two_digits(v, 17)
+        i = 19
+        if i < n && v[i] == '.' {
+            i += 1
+            let scale: u64 = 100_000
+            let first = i
+            while i < n && v[i] >= '0' && v[i] <= '9' {
+                // Finer than a microsecond doesn't fit.
+                if scale == 0 && v[i] != '0' { return .None }
+                micros += (v[i] - '0').to_u64() * scale
+                scale = scale / 10
+                i += 1
+            }
+            if i == first { return .None }
+        }
+    }
+    if h > 23 || m > 59 || s > 59 { return .None }
+    let at = day * MICROS_PER_DAY + ((h * 3600 + m * 60 + s) * 1_000_000 + micros).to_i64()
+    if i == n { return .Some((at, false)) }
+    if v[i] == 'Z' && i + 1 == n { return .Some((at, true)) }
+    if (v[i] != '+' && v[i] != '-') || i + 3 > n { return .None }
+    let zh = two_digits(v, i + 1)
+    let zm: u64 = 0
+    if i + 3 < n {
+        let k = if v[i + 3] == ':' { i + 4 } else { i + 3 }
+        if k + 2 != n { return .None }
+        zm = two_digits(v, k)
+    }
+    if zh > 23 || zm > 59 { return .None }
+    let shift = ((zh * 60 + zm) * 60_000_000).to_i64()
+    .Some((if v[i] == '+' { at - shift } else { at + shift }, true))
+}
+
+/// Read `n` pieces of text, given by `cell`, as a column of type `dt`. A piece is null if it's empty,
+/// but quoted text may be empty. `None` if one can't be read, or if the type isn't supported.
+@overflow(wrap)
+priv fn parse_column(n: u64, cell: (u64) -> [u8], dt: arrow.DataType) -> Option<arrow.Array> {
+    let valid: Vec<bool> = Vec.filled(n, true)
+    let ok: [bool] = valid.slice_mut(0, n)
+    if dt is .Boolean {
+        let bits = arrow.BitmapBuilder.with_capacity(n)
+        for i in 0..n {
+            let v = cell(i)
+            ok[i] = v.len() > 0
+            bits.append(v.len() > 0 && parse_bool(v)?)
+        }
+        let nulls = nulls_from(valid)
+        let a: Option<arrow.BooleanArray> = try arrow.BooleanArray.from_parts(bits.finish_buffer(), move nulls, 0, n)
+        return .Some(arrow.Array.Boolean(a?))
+    }
+    let w = width_of(dt)?
+    let vals: Vec<u8> = Vec.filled(n * w, 0)
+    let dst: [u8] = vals.slice_mut(0, n * w)
+    match dt {
+        .Int64 => for i in 0..n {
+            let v = cell(i)
+            if v.len() == 0 { ok[i] = false; continue }
+            let x = parse_int(v)?
+            std.bytes.store_u64_le_slice(mut dst, i * 8, x.to_u64())
+        }
+        .Float64 => for i in 0..n {
+            let v = cell(i)
+            if v.len() == 0 { ok[i] = false; continue }
+            let read: Option<f64> = try std.num.parse_f64_bytes(v)
+            let x = read?
+            std.bytes.store_u64_le_slice(mut dst, i * 8, x.to_bits())
+        }
+        .Date32 => for i in 0..n {
+            let v = cell(i)
+            if v.len() == 0 { ok[i] = false; continue }
+            std.bytes.store_u32_le_slice(mut dst, i * 4, parse_date(v)?.to_i32().to_u32())
+        }
+        .Timestamp { timezone, .. } => {
+            let want = timezone is .Some(_)
+            for i in 0..n {
+                let v = cell(i)
+                if v.len() == 0 { ok[i] = false; continue }
+                let (x, zoned) = parse_moment(v)?
+                if zoned != want { return .None }
+                std.bytes.store_u64_le_slice(mut dst, i * 8, x.to_u64())
+            }
+        }
+        .Float32 => for i in 0..n {
+            let v = cell(i)
+            if v.len() == 0 { ok[i] = false; continue }
+            let read: Option<f32> = try std.num.parse_f32_bytes(v)
+            let x = read?
+            std.bytes.store_u32_le_slice(mut dst, i * 4, x.to_bits())
+        }
+        .UInt64 | .Decimal128 { .. } => {
+            let scale: i8 = if dt is .Decimal128 { scale: s, .. } { s } else { 0 }
+            let digits: u64 = if dt is .Decimal128 { precision: p, .. } { p.to_u64() } else { 20 }
+            for i in 0..n {
+                let v = cell(i)
+                if v.len() == 0 { ok[i] = false; continue }
+                let x = parse_decimal(v, scale)?
+                let (lo, hi) = magnitude(x.lo, x.hi)
+                if !x.exact || digits_in(lo, hi) > digits { return .None }
+                if w == 8 { if x.hi != 0 { return .None } } else { std.bytes.store_u64_le_slice(mut dst, i * 16 + 8, x.hi) }
+                std.bytes.store_u64_le_slice(mut dst, i * w, x.lo)
+            }
+        }
+        _ => {
+            // The narrower integers.
+            let bits = (w * 8).to_i64()
+            let signed = dt is .Int8 | .Int16 | .Int32
+            let low: i64 = if signed { 0 - (1i64 << (bits - 1)) } else { 0 }
+            let high: i64 = if signed { (1i64 << (bits - 1)) - 1 } else { (1i64 << bits) - 1 }
+            for i in 0..n {
+                let v = cell(i)
+                if v.len() == 0 { ok[i] = false; continue }
+                let x = parse_int(v)?
+                if x < low || x > high { return .None }
+                for k in 0..w { dst[i * w + k] = ((x.to_u64() >> (k * 8)) & 255).to_u8() }
+            }
+        }
+    }
+    let nulls = nulls_from(valid)
+    let a: Option<arrow.PrimitiveArray> = try arrow.PrimitiveArray.from_parts(dt.clone(), buffer_of(move vals), move nulls, 0, n)
+    .Some(arrow.Array.Primitive(a?))
+}
+
+/// Bytes per value for the types that text can be read as, besides text and booleans.
+priv fn width_of(dt: arrow.DataType) -> Option<u64> {
+    match dt {
+        .Int8 | .UInt8 => .Some(1),
+        .Int16 | .UInt16 => .Some(2),
+        .Int32 | .UInt32 | .Float32 | .Date32 => .Some(4),
+        .Int64 | .UInt64 | .Float64 | .Timestamp { unit: .Microsecond, .. } => .Some(8),
+        .Decimal128 { .. } => .Some(16),
+        _ => .None,
+    }
+}
+
+priv fn digits_in(lo: u64, hi: u64) -> u64 {
+    if hi == 0 { return if lo == 0 { 0 } else { std.text.decimal_len(lo) } }
+    let buf: [u8; 48] = [0u8; 48]
+    put_wide(mut buf, 0, lo, hi)
+}
+
+priv fn nulls_from(valid: [bool]) -> arrow.NullBuffer {
+    let n = valid.len()
+    let all = true
+    for v in valid { all = all && v }
+    if all { return arrow.NullBuffer.none(n) }
+    let bits = arrow.BitmapBuilder.with_capacity(n)
+    for v in valid { bits.append(v) }
+    bits.finish_nulls()
+}
+
+/// A column's values as text, end to end. At least 16 more bytes follow the last one.
+priv struct Texts {
+    priv buf: Vec<u8>,
+    priv ends: Vec<u32>,
+}
+
+/// How values are written: as JSON, or as CSV with a delimiter.
+@derive(Copy)
+priv enum Style { Json, Csv(u8) }
+
+/// The rows that are turned into text at a time, few enough to stay in the processor's cache.
+priv const TEXT_ROWS: u64 = 8192
+
+/// Fail unless every value of the type can be written as text.
+priv fn check_text(dt: arrow.DataType, column: str) fails { Error } {
+    match dt {
+        .Struct { fields } => for f in fields { check_text(f.data_type, column)? }
+        .List { item } | .LargeList { item } => check_text(item.get().data_type, column)?
+        .Null | .Boolean | .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Float32 | .Float64
+            | .Utf8 | .LargeUtf8 | .Date32 | .Time32 { .. } | .Time64 { .. } | .Timestamp { .. } | .Decimal128 { .. } => {}
+        _ => fail Error.UnsupportedType { column: column.clone() },
+    }
+}
+
+/// Rows `from..to` as text. Nulls are `null` in JSON and nothing in CSV. The type must have passed
+/// [[check_text]].
+priv fn column_text(a: arrow.Array, from: u64, to: u64, style: Style) -> Texts {
+    let n = to - from
+    let json = style is .Json
+    if a is .Binary(x) { return string_text(bytes_column(x), known_nulls(a, from, n), from, n, style) }
+    if a is .Struct(_) | .List(_) {
+        let t = if a is .Struct(x) {
+            let parts: Vec<Texts> = []
+            for i in 0..x.num_fields() { parts.push(column_text(x.column(i), from, to, .Json)) }
+            weave(parts, json_heads(x.fields()), "}", n)
+        } else if a is .List(x) { list_text(x, from, to) } else { Texts { buf: [], ends: [] } }
+        if json { return if a.null_count() > 0 { with_nulls(t, valid_rows(a, [], from, n)) } else { move t } }
+        // CSV has no nested values, so they go in as JSON.
+        let offsets: Vec<u8> = Vec.filled(n * 4 + 4, 0)
+        let dst: [u8] = offsets.slice_mut(0, n * 4 + 4)
+        for i in 0..n { std.bytes.store_u32_le_slice(mut dst, i * 4 + 4, t.ends[i]) }
+        let col = BytesColumn { offsets, data: t.buf, base: 0, large: false, skip: 0 }
+        return string_text(col, known_nulls(a, from, n), 0, n, style)
+    }
+
+    let buf: Vec<u8> = Vec.filled(n * 48 + 64, 0)
+    let ends: Vec<u32> = Vec.filled(n, 0)
+    let at = plain_text(a, from, json, mut buf.slice_mut(0, n * 48 + 64), mut ends.slice_mut(0, n))
+    buf.truncate(at + 16)
+    Texts { buf: move buf, ends: move ends }
+}
+
+/// Which rows aren't null, or nothing if none are.
+priv fn known_nulls(a: arrow.Array, from: u64, n: u64) -> Vec<bool> {
+    if a.null_count() == 0 { return [] }
+    valid_rows(a, [], from, n)
+}
+
+/// Write numbers, booleans, dates and times, each at most 48 bytes long.
+@overflow(wrap)
+priv fn plain_text(a: arrow.Array, from: u64, json: bool, mut out: [u8], mut ends: [u32]) -> u64 {
+    let n = ends.len()
+    let at: u64 = 0
+    let has_nulls = a.null_count() > 0
+    let ok = known_nulls(a, from, n)
+    if a is .Boolean(x) {
+        for i in 0..n {
+            at = if has_nulls && !ok[i] { put_null(mut out, at, json) } else { put_short(mut out, at, if x.value(from + i) { "true" } else { "false" }) }
+            ends[i] = at.to_u32()
+        }
+        return at
+    }
+    if a is .Primitive(x) { return number_text(x, ok, from, json, mut out, mut ends) }
+    for i in 0..n {
+        at = put_null(mut out, at, json)
+        ends[i] = at.to_u32()
+    }
+    at
+}
+
+/// [[plain_text]] for everything that's stored as a number.
+@overflow(wrap)
+priv fn number_text(x: arrow.PrimitiveArray, ok: [bool], from: u64, json: bool, mut out: [u8], mut ends: [u32]) -> u64 {
+    let n = ends.len()
+    let at: u64 = 0
+    let has_nulls = ok.len() > 0
+    let w = x.byte_width()
+    let src: [u8] = x.raw_values()[from * w..(from + n) * w]
+    let dt = x.data_type()
+    match dt {
+        .Int64 => for i in 0..n {
+            at = if has_nulls && !ok[i] { put_null(mut out, at, json) } else { std.text.write_i64(mut out, at, std.bytes.load_u64_le(src, i * 8).to_i64()) }
+            ends[i] = at.to_u32()
+        }
+        .Float64 => for i in 0..n {
+            at = if has_nulls && !ok[i] { put_null(mut out, at, json) } else { put_float(mut out, at, std.f64.from_bits(std.bytes.load_u64_le(src, i * 8)), json) }
+            ends[i] = at.to_u32()
+        }
+        _ => {
+            // Dates and times: how many ticks a second has, and how many digits they take.
+            let (ticks, places): (i64, u64) = match dt {
+                .Time32 { unit } | .Time64 { unit } | .Timestamp { unit, .. } =>
+                    match unit { .Second => (1, 0), .Millisecond => (1000, 3), .Microsecond => (1_000_000, 6), .Nanosecond => (1_000_000_000, 9) },
+                _ => (1, 0),
+            }
+            let zoned = dt is .Timestamp { timezone: .Some(_), .. }
+            // JSON has no dates or times either, so they're strings.
+            let quoted = json && dt is .Date32 | .Time32 { .. } | .Time64 { .. } | .Timestamp { .. }
+            for i in 0..n {
+                if has_nulls && !ok[i] {
+                    at = put_null(mut out, at, json)
+                    ends[i] = at.to_u32()
+                    continue
+                }
+                let bits: u64 = match w {
+                    1 => src[i].to_u64(),
+                    2 => std.bytes.load_u16_le(src, i * 2).to_u64(),
+                    4 => std.bytes.load_u32_le(src, i * 4).to_u64(),
+                    _ => std.bytes.load_u64_le(src, i * w),
+                }
+                if quoted {
+                    out[at] = '"'
+                    at += 1
+                }
+                match dt {
+                    .UInt8 | .UInt16 | .UInt32 | .UInt64 => at = std.text.write_decimal(mut out, at, bits),
+                    .Float32 => at = put_single(mut out, at, std.f32.from_bits(bits.to_u32()), json),
+                    .Date32 => at = put_date(mut out, at, bits.to_u32().to_i32().to_i64()),
+                    .Decimal128 { scale, .. } => at = put_decimal(mut out, at, bits, std.bytes.load_u64_le(src, i * 16 + 8), scale),
+                    .Time32 { .. } => at = put_clock(mut out, at, bits.to_i64(), ticks, places),
+                    .Time64 { .. } => at = put_clock(mut out, at, bits.to_i64(), ticks, places),
+                    .Timestamp { .. } => {
+                        let day = bits.to_i64().div_floor(ticks * 86_400)
+                        at = put_date(mut out, at, day)
+                        out[at] = ' '
+                        at = put_clock(mut out, at + 1, bits.to_i64() - day * ticks * 86_400, ticks, places)
+                        if zoned {
+                            out[at] = 'Z'
+                            at += 1
+                        }
+                    }
+                    _ => {
+                        let up = (64 - w * 8).to_i64()
+                        at = std.text.write_i64(mut out, at, (bits.to_i64() << up) >> up)
+                    }
+                }
+                if quoted {
+                    out[at] = '"'
+                    at += 1
+                }
+                ends[i] = at.to_u32()
+            }
+        }
+    }
+    at
+}
+
+@inline(always)
+priv fn put_null(mut out: [u8], at: u64, json: bool) -> u64 { if json { put_short(mut out, at, "null") } else { at } }
+
+/// Copy a few bytes.
+@inline(always)
+@overflow(wrap)
+priv fn put_short(mut out: [u8], at: u64, s: [u8]) -> u64 {
+    for i in 0..s.len() { out[at + i] = s[i] }
+    at + s.len()
+}
+
+/// The shortest text that reads back the same. JSON has no NaN or infinity, so they become null.
+@inline
+priv fn put_float(mut out: [u8], at: u64, x: f64, json: bool) -> u64 {
+    if !json && !(x - x == 0.0) { return put_short(mut out, at, if x.is_nan() { "nan" } else if x > 0.0 { "inf" } else { "-inf" }) }
+    let end = at
+    std.json.put_f64(mut out, mut end, x)
+    end
+}
+
+priv fn put_single(mut out: [u8], at: u64, x: f32, json: bool) -> u64 {
+    if !(x - x == 0.0) { return put_float(mut out, at, x.to_f64(), json) }
+    let end = at
+    std.json.put_f32(mut out, mut end, x)
+    end
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_two(mut out: [u8], at: u64, x: u64) {
+    out[at] = (x / 10 + 48).to_u8()
+    out[at + 1] = (x % 10 + 48).to_u8()
+}
+
+@overflow(wrap)
+priv fn put_date(mut out: [u8], at: u64, day: i64) -> u64 {
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return std.text.write_i64(mut out, at, day) }
+    let d = std.time.civil_from_days(day)
+    let year = d.year.to_i64()
+    let end = at
+    if year >= 0 && year <= 9999 {
+        put_two(mut out, at, year.to_u64() / 100)
+        put_two(mut out, at + 2, year.to_u64() % 100)
+        end = at + 4
+    } else { end = std.text.write_i64(mut out, at, year) }
+    out[end] = '-'
+    put_two(mut out, end + 1, d.month.to_u64())
+    out[end + 3] = '-'
+    put_two(mut out, end + 4, d.day.to_u64())
+    end + 6
+}
+
+/// `HH:MM:SS`, with a fraction of `places` digits unless it's zero.
+@overflow(wrap)
+priv fn put_clock(mut out: [u8], at: u64, x: i64, ticks: i64, places: u64) -> u64 {
+    let s = (x / ticks).to_u64()
+    put_two(mut out, at, s / 3600 % 100)
+    out[at + 2] = ':'
+    put_two(mut out, at + 3, s / 60 % 60)
+    out[at + 5] = ':'
+    put_two(mut out, at + 6, s % 60)
+    let rest = (x % ticks).to_u64()
+    if rest == 0 { return at + 8 }
+    out[at + 8] = '.'
+    for k in 0..places {
+        out[at + 8 + places - k] = (rest % 10 + 48).to_u8()
+        rest = rest / 10
+    }
+    at + 9 + places
+}
+
+/// All digits of a 128-bit number.
+@overflow(wrap)
+priv fn put_wide(mut out: [u8], at: u64, lo: u64, hi: u64) -> u64 {
+    if hi == 0 { return std.text.write_decimal(mut out, at, lo) }
+    // Long division by a billion, 32 bits at a time.
+    let limbs: [u64; 4] = [lo & 0xffff_ffff, lo >> 32, hi & 0xffff_ffff, hi >> 32]
+    let rest: u64 = 0
+    for k in 0..4 {
+        let x = (rest << 32) | limbs[3 - k]
+        limbs[3 - k] = x / 1_000_000_000
+        rest = x % 1_000_000_000
+    }
+    let end = put_wide(mut out, at, limbs[0] | (limbs[1] << 32), limbs[2] | (limbs[3] << 32))
+    for k in 0..9u64 {
+        out[end + 8 - k] = (rest % 10 + 48).to_u8()
+        rest = rest / 10
+    }
+    end + 9
+}
+
+@overflow(wrap)
+priv fn put_decimal(mut out: [u8], at: u64, lo: u64, hi: u64, scale: i8) -> u64 {
+    let start = at
+    if hi & SIGN != 0 {
+        out[start] = '-'
+        start += 1
+    }
+    let (l, h) = magnitude(lo, hi)
+    let end = put_wide(mut out, start, l, h)
+    if scale <= 0 {
+        for _ in 0..0 - scale.to_i64() {
+            out[end] = '0'
+            end += 1
+        }
+        return end
+    }
+    let places = scale.to_u64()
+    // At least one digit stays in front of the point.
+    while end - start <= places {
+        for k in 0..end - start { out[end - k] = out[end - k - 1] }
+        out[start] = '0'
+        end += 1
+    }
+    for k in 0..places { out[end - k] = out[end - k - 1] }
+    out[end - places] = '.'
+    end + 1
+}
+
+/// Copy `len` bytes, as two whole words if that's enough and there's room.
+@inline(always)
+@overflow(wrap)
+priv fn put_bytes(mut out: [u8], at: u64, src: [u8], from: u64, len: u64) -> u64 {
+    if len <= 16 && from + 16 <= src.len() && at + 16 <= out.len() {
+        std.bytes.store_u64_le_slice(mut out, at, std.bytes.load_u64_le(src, from))
+        std.bytes.store_u64_le_slice(mut out, at + 8, std.bytes.load_u64_le(src, from + 8))
+    } else {
+        let _ = std.slice.copy_bytes(mut out[at..at + len], src[from..from + len])
+    }
+    at + len
+}
+
+/// Strings, quoted and escaped as needed. `ok` tells which aren't null, or is empty if none are.
+@overflow(wrap)
+priv fn string_text(c: BytesColumn, ok: [bool], base: u64, n: u64, style: Style) -> Texts {
+    let ends: Vec<u32> = Vec.filled(n, 0)
+    if n == 0 { return Texts { buf: Vec.filled(16, 0), ends: move ends } }
+    let all: [u8] = c.data[bounds_of(c, base).0..bounds_of(c, base + n - 1).1]
+    // One look at all the bytes nearly always shows that none needs care.
+    let clean = match style {
+        .Json => std.json.find_escape(all, 0) == all.len(),
+        .Csv(d) => std.bytes.find_byte3(all, 0, all.len(), d, '"', '\n') == all.len() && std.bytes.find_byte_opt(all, '\r') is .None,
+    }
+    let grown = if clean { 1u64 } else if style is .Json { 6 } else { 2 }
+    let room = all.len() * grown + n * 4 + 32
+    let buf: Vec<u8> = Vec.filled(room, 0)
+    let out: [u8] = buf.slice_mut(0, room)
+    let at: u64 = 0
+    for i in 0..n {
+        if ok.len() > 0 && !ok[i] { at = put_null(mut out, at, style is .Json) } else {
+            let (from, to) = bounds_of(c, base + i)
+            match style {
+                .Json => {
+                    if clean {
+                        out[at] = '"'
+                        at = put_bytes(mut out, at + 1, c.data, from, to - from)
+                        out[at] = '"'
+                        at += 1
+                    } else { std.json.put_str_bytes(mut out, mut at, c.data[from..to]) }
+                }
+                .Csv(d) => {
+                    // An empty string is quoted to tell it from null.
+                    if from == to { at = put_short(mut out, at, "\"\"") }
+                    else if clean || !needs_quotes(c.data[from..to], d) { at = put_bytes(mut out, at, c.data, from, to - from) }
+                    else {
+                        out[at] = '"'
+                        at += 1
+                        for b in c.data[from..to] {
+                            out[at] = b
+                            at += 1
+                            if b == '"' {
+                                out[at] = b
+                                at += 1
+                            }
+                        }
+                        out[at] = '"'
+                        at += 1
+                    }
+                }
+            }
+        }
+        ends[i] = at.to_u32()
+    }
+    buf.truncate(at + 16)
+    Texts { buf: move buf, ends: move ends }
+}
+
+priv fn needs_quotes(v: [u8], delimiter: u8) -> bool {
+    for b in v { if b == delimiter || b == '"' || b == '\n' || b == '\r' { return true } }
+    false
+}
+
+/// What to write before each member of a JSON object: `{"a":`, `,"b":` and so on.
+priv fn json_heads(fields: [arrow.Field]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in 0..fields.len() {
+        let h: Vec<u8> = [if i == 0 { '{' } else { ',' }]
+        let room = fields[i].name.len() * 6 + 2
+        let key: Vec<u8> = Vec.filled(room, 0)
+        let at: u64 = 0
+        std.json.put_str_bytes(mut key.slice_mut(0, room), mut at, fields[i].name)
+        h.push_bytes(key[0..at])
+        h.push_byte(':')
+        out.push(move h)
+    }
+    out
+}
+
+/// Put the parts of each row together: every one after its head, and `tail` at the end.
+@overflow(wrap)
+priv fn weave(parts: [Texts], heads: [Vec<u8>], tail: [u8], n: u64) -> Texts {
+    let total = n * tail.len()
+    let lens: Vec<u64> = []
+    let padded: Vec<Vec<u8>> = []
+    for p in 0..parts.len() {
+        lens.push(heads[p].len())
+        total += n * heads[p].len() + if n > 0 { parts[p].ends[n - 1].to_u64() } else { 0 }
+        let h = heads[p].clone()
+        for _ in 0..16 { h.push_byte(0) }
+        padded.push(move h)
+    }
+    let buf: Vec<u8> = Vec.filled(total + 16, 0)
+    let out: [u8] = buf.slice_mut(0, total + 16)
+    let ends: Vec<u32> = Vec.filled(n, 0)
+    let at: u64 = 0
+    for i in 0..n {
+        for p in 0..parts.len() {
+            at = put_bytes(mut out, at, padded[p], 0, lens[p])
+            let from = if i == 0 { 0 } else { parts[p].ends[i - 1].to_u64() }
+            at = put_bytes(mut out, at, parts[p].buf, from, parts[p].ends[i].to_u64() - from)
+        }
+        at = put_short(mut out, at, tail)
+        ends[i] = at.to_u32()
+    }
+    Texts { buf: move buf, ends: move ends }
+}
+
+@overflow(wrap)
+priv fn list_text(x: arrow.ListArray, from: u64, to: u64) -> Texts {
+    // Null and empty rows may point anywhere.
+    let first = x.values().len()
+    let last: u64 = 0
+    for r in from..to {
+        let (a, b) = range_at(x, r)
+        if a < b {
+            first = std.num.min(first, a)
+            last = std.num.max(last, b)
+        }
+    }
+    first = std.num.min(first, last)
+    let items = column_text(x.values(), first, last, .Json)
+    let buf: Vec<u8> = Vec.with_capacity(items.buf.len() + (last - first) + (to - from) * 2 + 16)
+    let ends: Vec<u32> = []
+    for r in from..to {
+        let (a, b) = range_at(x, r)
+        buf.push_byte('[')
+        for k in a..b {
+            if k > a { buf.push_byte(',') }
+            let start = if k == first { 0 } else { items.ends[k - first - 1].to_u64() }
+            buf.push_bytes(items.buf[start..items.ends[k - first].to_u64()])
+        }
+        buf.push_byte(']')
+        ends.push(buf.len().to_u32())
+    }
+    buf.resize_u8(buf.len() + 16, 0)
+    Texts { buf: move buf, ends: move ends }
+}
+
+/// Put `null` where a value is null.
+priv fn with_nulls(t: Texts, ok: [bool]) -> Texts {
+    let buf: Vec<u8> = []
+    let ends: Vec<u32> = []
+    for i in 0..ok.len() {
+        if ok[i] { buf.push_bytes(t.buf[if i == 0 { 0 } else { t.ends[i - 1].to_u64() }..t.ends[i].to_u64()]) } else { buf.push_str("null") }
+        ends.push(buf.len().to_u32())
+    }
+    buf.resize_u8(buf.len() + 16, 0)
+    Texts { buf: move buf, ends: move ends }
+}
+
+/// Every row of `b` as text, each made of the columns after their `heads`, then a newline.
+priv fn rows_text(b: arrow.RecordBatch, heads: [Vec<u8>], tail: [u8], style: Style, first: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    for f in b.schema().fields { check_text(f.data_type, f.name)? }
+    let n = b.num_rows()
+    let pieces = std.tasks.par_map_dynamic(numbers((n + TEXT_ROWS - 1) / TEXT_ROWS), 1) { k =>
+        let from = k * TEXT_ROWS
+        let to = std.num.min(from + TEXT_ROWS, n)
+        let parts: Vec<Texts> = []
+        for c in 0..b.num_columns() { parts.push(column_text(b.column(c), from, to, style)) }
+        let Texts { buf, .. } = weave(parts, heads, tail, to - from)
+        buf.truncate(buf.len() - 16)
+        buf
+    }
+    join_text(first, pieces)
+}
+
+/// `first`, then the pieces, end to end.
+priv fn join_text(first: [u8], pieces: [Vec<u8>]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = []
+    let at = first.len()
+    for p in pieces {
+        starts.push(at)
+        at += p.len()
+    }
+    let out: Vec<u8> = Vec.filled(at, 0)
+    let _ = std.slice.copy_bytes(mut out[0..first.len()], first)
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(first.len(), at), BLOCK) { k, mut dst =>
+        let from = first.len() + k * BLOCK
+        let to = from + dst.len()
+        let p = first_above(starts, from) - 1
+        let done = from
+        while done < to {
+            let stop = std.num.min(starts[p] + pieces[p].len(), to)
+            if stop > done {
+                let _ = std.slice.copy_bytes(mut dst[done - from..stop - from], pieces[p][done - starts[p]..stop - starts[p]])
+                done = stop
+            }
+            p += 1
+        }
+    }
+    out
+}
