@@ -335,11 +335,11 @@ test "nested JSON survives a trip through Parquet" {
     }
 }
 
-test "broken CSV and JSON say where" {
+test "broken CSV and JSON fail" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        let csv = try { let _ = read_csv(std.bytes.of_str("a,b\n1,2\n3\n"))?; false } catch { Error.InvalidCsv { .. } => true, _ => false }
-        assert csv
-        let json = try { let _ = read_json(std.bytes.of_str("{\"a\":1}\n{\"a\":"))?; false } catch { Error.InvalidJson { .. } => true, _ => false }
-        assert json
+        let csv: Option<Vec<arrow.RecordBatch>> = try read_csv(std.bytes.of_str("a,b\n1,2\n3\n"))
+        assert csv is .None
+        let json: Option<Vec<arrow.RecordBatch>> = try read_json(std.bytes.of_str("{\"a\":1}\n{\"a\":"))
+        assert json is .None
     }
 }
