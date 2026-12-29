@@ -5,7 +5,7 @@ namespace marrow
 priv const NO_ROW: u64 = std.u64.MAX
 
 /// Copy the given rows of `a`, in order. Rows may repeat.
-pub fn take(a: arrow.Array, rows: [u64]) -> arrow.Array fails { Error, arrow.Error } {
+pub fn take(a: arrow.Array, rows: [u64]) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     let n = a.len()
     for r in rows {
         if r >= n { fail arrow.Error.OutOfBounds }
@@ -14,16 +14,16 @@ pub fn take(a: arrow.Array, rows: [u64]) -> arrow.Array fails { Error, arrow.Err
 }
 
 /// [[take]] on every column of a batch.
-pub fn take_batch(b: arrow.RecordBatch, rows: [u64]) -> arrow.RecordBatch fails { Error, arrow.Error } {
+pub fn take_batch(b: arrow.RecordBatch, rows: [u64]) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     let cols: Vec<arrow.Array> = Vec.with_capacity(b.num_columns())
     for i in 0..b.num_columns() { cols.push(take(b.column(i), rows)?) }
     arrow.RecordBatch.with_row_count(b.schema().to_owned(), move cols, rows.len())?
 }
 
 /// Copy rows that are in range or `NO_ROW`.
-priv fn gather(a: arrow.Array, rows: [u64]) -> arrow.Array fails { Error, arrow.Error } {
+priv fn gather(a: arrow.Array, rows: [u64]) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     let n = rows.len()
-    let nulls = gather_nulls(a, rows)
+    let nulls = gather_nulls(a, rows)?
     match a {
         .Boolean(x) => {
             let bits = arrow.BitmapBuilder.with_capacity(n)
@@ -37,19 +37,16 @@ priv fn gather(a: arrow.Array, rows: [u64]) -> arrow.Array fails { Error, arrow.
             )?)
         }
         .Binary(x) => {
-            let col = bytes_column(x)
-            let offsets = BinaryOffsets.new(x.is_large(), n)
-            // Nulls may cover bytes, so they are written as empty.
-            let skip_nulls = x.null_count() > 0
+            let parts = std.tasks.par_map_dynamic(chunks(n), 1) { k => gather_strings(x, rows[k * CHUNK..chunk_end(k, n)]) }
             let total: u64 = 0
-            for r in rows {
-                if r != NO_ROW && !(skip_nulls && !x.is_valid(r)) {
-                    let (from, to) = bounds_of(col, r)
-                    total += to - from
-                }
-                offsets.push(total)?
+            for p in parts { total += p.data.len() }
+            let data: Vec<u8> = Vec.with_capacity(total)
+            let offsets = BinaryOffsets.new(x.is_large(), n)
+            for p in parts {
+                let base = data.len()
+                for e in p.ends { offsets.push(base + e)? }
+                data.push_bytes(p.data)
             }
-            let data = gather_bytes(x, col, rows, total, skip_nulls)
             arrow.Array.Binary(arrow.BinaryArray.from_parts(
                 binary_kind(x), buffer_of(move offsets.bytes), buffer_of(move data), move nulls, 0, n,
             )?)
@@ -58,23 +55,38 @@ priv fn gather(a: arrow.Array, rows: [u64]) -> arrow.Array fails { Error, arrow.
     }
 }
 
-priv fn gather_nulls(a: arrow.Array, rows: [u64]) -> arrow.NullBuffer {
-    if a.null_count() == 0 {
-        let missing = for r in rows { if r == NO_ROW { break true } } else { false }
-        if !missing { return arrow.NullBuffer.none(rows.len()) }
+priv fn has_no_row(rows: [u64]) -> bool {
+    for r in rows { if r == NO_ROW { return true } }
+    false
+}
+
+/// Validity for the gathered rows, one byte of bits at a time.
+priv fn gather_nulls(a: arrow.Array, rows: [u64]) -> arrow.NullBuffer needs { std.tasks.Tasks } fails { arrow.Error } {
+    let n = rows.len()
+    let all_valid = a.null_count() == 0
+    let missing = all_valid && has_no_row(rows)
+    if all_valid && !missing { return arrow.NullBuffer.none(n) }
+    let bits: Vec<u8> = Vec.filled((n + 7) / 8, 0)
+    std.tasks.par_for_chunks_mut(mut bits.slice_mut(0, (n + 7) / 8), CHUNK / 8) { k, mut dst =>
+        for i in k * CHUNK..chunk_end(k, n) {
+            let r = rows[i]
+            if r != NO_ROW && (all_valid || a.is_valid(r)) { dst[(i - k * CHUNK) / 8] |= 1u8 << (i % 8).to_u8() }
+        }
     }
-    let nulls = arrow.NullBuilder.new()
-    for r in rows {
-        if r != NO_ROW && a.is_valid(r) { nulls.append_valid() } else { nulls.append_null() }
+    arrow.NullBuffer.from_buffer(buffer_of(move bits), 0, n)?
+}
+
+priv fn gather_fixed(src: [u8], width: u64, rows: [u64]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(rows.len() * width, 0)
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(0, rows.len() * width), CHUNK * width) { k, mut dst =>
+        gather_fixed_run(src, width, rows[k * CHUNK..chunk_end(k, rows.len())], mut dst)
     }
-    nulls.finish()
+    out
 }
 
 @overflow(wrap)
-priv fn gather_fixed(src: [u8], width: u64, rows: [u64]) -> Vec<u8> {
+priv fn gather_fixed_run(src: [u8], width: u64, rows: [u64], mut dst: [u8]) {
     let n = rows.len()
-    let out: Vec<u8> = Vec.filled(n * width, 0)
-    let dst: [u8] = out.slice_mut(0, n * width)
     if width == 8 {
         for i in 0..n {
             let r = rows[i]
@@ -92,19 +104,37 @@ priv fn gather_fixed(src: [u8], width: u64, rows: [u64]) -> Vec<u8> {
             for k in 0..width { dst[i * width + k] = src[r * width + k] }
         }
     }
-    out
 }
 
-/// Copy the bytes of `rows` end to end. Short values are copied as whole words where there is room.
+/// Values laid end to end, and where each one ends.
+priv struct Strings {
+    priv data: Vec<u8>,
+    priv ends: Vec<u64>,
+}
+
+/// Collect the values of `rows`. Short values are copied as whole words where there is room.
 @overflow(wrap)
-priv fn gather_bytes(x: arrow.BinaryArray, col: BytesColumn, rows: [u64], total: u64, skip_nulls: bool) -> Vec<u8> {
-    let out: Vec<u8> = Vec.filled(total, 0)
-    let dst: [u8] = out.slice_mut(0, total)
+priv fn gather_strings(x: arrow.BinaryArray, rows: [u64]) -> Strings {
+    let col = bytes_column(x)
+    // Nulls may cover bytes, so they are written as empty.
+    let skip_nulls = x.null_count() > 0
+    let ends: Vec<u64> = Vec.filled(rows.len(), 0)
+    let total: u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r != NO_ROW && !(skip_nulls && !x.is_valid(r)) {
+            let (from, to) = bounds_of(col, r)
+            total += to - from
+        }
+        ends[i] = total
+    }
+    let data: Vec<u8> = Vec.filled(total, 0)
+    let dst: [u8] = data.slice_mut(0, total)
     let at: u64 = 0
-    for r in rows {
-        if r == NO_ROW || (skip_nulls && !x.is_valid(r)) { continue }
-        let (from, to) = bounds_of(col, r)
-        let len = to - from
+    for i in 0..rows.len() {
+        let len = ends[i] - at
+        if len == 0 { continue }
+        let (from, _) = bounds_of(col, rows[i])
         if len <= 16 && from + 16 <= col.data.len() && at + 16 <= total {
             std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(col.data, from))
             std.bytes.store_u64_le_slice(mut dst, at + 8, std.bytes.load_u64_le(col.data, from + 8))
@@ -113,11 +143,11 @@ priv fn gather_bytes(x: arrow.BinaryArray, col: BytesColumn, rows: [u64], total:
         }
         at += len
     }
-    out
+    Strings { data: move data, ends: move ends }
 }
 
 /// Join batches with the same columns into one.
-pub fn concat(batches: [arrow.RecordBatch]) -> arrow.RecordBatch fails { Error, arrow.Error } {
+pub fn concat(batches: [arrow.RecordBatch]) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     if batches.len() == 0 { return arrow.RecordBatch.new_empty(arrow.Schema.new([]))? }
     let schema = batches[0].schema().to_owned()
     let rows: u64 = 0
@@ -131,7 +161,14 @@ pub fn concat(batches: [arrow.RecordBatch]) -> arrow.RecordBatch fails { Error, 
         rows += b.num_rows()
     }
     let cols: Vec<arrow.Array> = []
-    for c in 0..schema.num_fields() { cols.push(concat_column(batches, c, rows)?) }
+    let which: Vec<u64> = []
+    for c in 0..schema.num_fields() { which.push(c) }
+    let done = std.tasks.par_map_dynamic(which, 1) { c =>
+        let a: Option<arrow.Array> = try concat_column(batches, c, rows)
+        a
+    }
+    // A task can't pass on several kinds of error, so a failed column runs again here to raise its own.
+    for r in move done { cols.push(r ?? concat_column(batches, cols.len(), rows)?) }
     arrow.RecordBatch.with_row_count(move schema, move cols, rows)?
 }
 

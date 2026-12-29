@@ -11,7 +11,7 @@ pub struct SortKey {
 
 /// The row order that sorts `b` by `keys`, most significant first. Equal rows keep their order.
 /// NaN sorts above every other number.
-pub fn sort_indices(b: arrow.RecordBatch, keys: [SortKey]) -> Vec<u64> fails { Error, arrow.Error } {
+pub fn sort_indices(b: arrow.RecordBatch, keys: [SortKey]) -> Vec<u64> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     let n = b.num_rows()
     if n >= NO_CODE.to_u64() { fail arrow.Error.SizeLimit }
     let rows: Vec<u64> = Vec.filled(n, 0)
@@ -22,19 +22,19 @@ pub fn sort_indices(b: arrow.RecordBatch, keys: [SortKey]) -> Vec<u64> fails { E
         let a = b.column(column_index(b, keys[at].column)?)
         let ords = sort_ordinals(a, keys[at].column)?
         if keys[at].descending { for i in 0..n { ords[i] = ords[i] ^ std.u64.MAX } }
-        radix_sort(ords, mut rows)
+        rows = sort_rows(ords, rows)
         if a.null_count() > 0 { rows = nulls_to_end(a, rows, keys[at].nulls_first) }
     }
     rows
 }
 
 /// Sort a batch. See [[sort_indices]].
-pub fn sort_batch(b: arrow.RecordBatch, keys: [SortKey]) -> arrow.RecordBatch fails { Error, arrow.Error } {
+pub fn sort_batch(b: arrow.RecordBatch, keys: [SortKey]) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     take_batch(b, sort_indices(b, keys)?)?
 }
 
 /// Ordinals for numbers. For strings and binary, each distinct value's rank.
-priv fn sort_ordinals(a: arrow.Array, name: str) -> Vec<u64> fails { Error } {
+priv fn sort_ordinals(a: arrow.Array, name: str) -> Vec<u64> needs { std.tasks.Tasks } fails { Error } {
     if a is .Binary(x) {
         let (c, _) = encode_bytes(x)
         let col = bytes_column(x)
@@ -62,19 +62,93 @@ priv const DIGIT_BITS: u64 = 11
 priv const DIGITS: u64 = 6
 priv const BUCKETS: u64 = 1 << DIGIT_BITS
 
-/// Stably reorder `rows` so `ords[row]` ascends, one 11-bit digit at a time from the lowest.
+priv const SPLITS: u64 = 64
+
+/// Stably reorder `rows` so `ords[row]` ascends.
+///
+/// Values picked from a sample cut the rows into ranges. Each chunk deals its rows out to the
+/// ranges, then each range is sorted on its own.
+priv fn sort_rows(ords: [u64], rows: [u64]) -> Vec<u64> needs { std.tasks.Tasks } {
+    let n = rows.len()
+    if n < CHUNK * 2 {
+        let keys: Vec<u64> = Vec.with_capacity(n)
+        for r in rows { keys.push(ords[r]) }
+        return radix_sort(move keys, rows.to_vec())
+    }
+    let sample: Vec<u64> = []
+    for i in 0..SPLITS * 32 { sample.push(ords[rows[i * (n / (SPLITS * 32))]]) }
+    sample.sort_unstable()
+    let cuts: Vec<u64> = []
+    for i in 1..SPLITS { cuts.push(sample[i * 32]) }
+
+    let parts = std.tasks.par_map_dynamic(chunks(n), 1) { k => deal(ords, rows[k * CHUNK..chunk_end(k, n)], cuts) }
+    let ranges: Vec<u64> = []
+    for r in 0..SPLITS { ranges.push(r) }
+    let sorted = std.tasks.par_map_dynamic(ranges, 1) { r =>
+        let total: u64 = 0
+        for p in parts { total += p.starts[r + 1] - p.starts[r] }
+        let keys: Vec<u64> = Vec.with_capacity(total)
+        let part: Vec<u64> = Vec.with_capacity(total)
+        for p in parts {
+            for i in p.starts[r]..p.starts[r + 1] {
+                keys.push(p.keys[i])
+                part.push(p.rows[i])
+            }
+        }
+        radix_sort(move keys, move part)
+    }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for s in sorted { out.append_copy(s) }
+    out
+}
+
+/// One chunk's rows grouped by range: range `r` is `starts[r]..starts[r + 1]`.
+priv struct Dealt {
+    priv keys: Vec<u64>,
+    priv rows: Vec<u64>,
+    priv starts: Vec<u64>,
+}
+
+@overflow(wrap)
+priv fn deal(ords: [u64], rows: [u64], cuts: [u64]) -> Dealt {
+    let n = rows.len()
+    let range: Vec<u64> = Vec.filled(n, 0)
+    let starts: Vec<u64> = Vec.filled(SPLITS + 1, 0)
+    for i in 0..n {
+        // How many cuts are at or below the key: a binary search over 63 cuts takes 6 steps.
+        let key = ords[rows[i]]
+        let r: u64 = 0
+        let step: u64 = SPLITS / 2
+        while step > 0 {
+            r += if cuts[r + step - 1] <= key { step } else { 0 }
+            step /= 2
+        }
+        range[i] = r
+        starts[r + 1] += 1
+    }
+    for r in 0..SPLITS { starts[r + 1] += starts[r] }
+    let at = starts.clone()
+    let keys_out: Vec<u64> = Vec.filled(n, 0)
+    let rows_out: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n {
+        let to = at[range[i]]
+        at[range[i]] = to + 1
+        keys_out[to] = ords[rows[i]]
+        rows_out[to] = rows[i]
+    }
+    Dealt { keys: move keys_out, rows: move rows_out, starts: move starts }
+}
+
+/// Stably sort `rows` by the key beside each, one 11-bit digit at a time from the lowest.
 /// Digits that are the same in every row are skipped.
 @overflow(wrap)
-priv fn radix_sort(ords: [u64], mut rows: Vec<u64>) {
+priv fn radix_sort(move keys: Vec<u64>, move rows: Vec<u64>) -> Vec<u64> {
     let n = rows.len()
-    if n < 2 { return }
-    let keys: Vec<u64> = Vec.filled(n, 0)
+    if n < 2 { return rows }
     let counts: Vec<u64> = Vec.filled(BUCKETS * DIGITS, 0)
-    let ks: [u64] = keys.slice_mut(0, n)
     let cs: [u64] = counts.slice_mut(0, BUCKETS * DIGITS)
     for i in 0..n {
-        let k = ords[rows[i]]
-        ks[i] = k
+        let k = keys[i]
         for d in 0..DIGITS { cs[d * BUCKETS + ((k >> (d * DIGIT_BITS)) & (BUCKETS - 1))] += 1 }
     }
     let keys2: Vec<u64> = Vec.filled(n, 0)
@@ -93,6 +167,7 @@ priv fn radix_sort(ords: [u64], mut rows: Vec<u64>) {
         std.mem.swap(mut keys, mut keys2)
         std.mem.swap(mut rows, mut rows2)
     }
+    rows
 }
 
 @overflow(wrap)

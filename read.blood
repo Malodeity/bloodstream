@@ -35,7 +35,7 @@ priv fn schema_of(meta: parquet.FileMetaData) -> arrow.Schema fails { parquet.Er
 pub fn read_parquet(
     file: [u8],
     columns: [str],
-) -> Vec<arrow.RecordBatch> fails { Error, parquet.Error, arrow.Error } {
+) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let meta = parquet.read_metadata(file)?
     let picked: Vec<u64> = []
     if columns.len() == 0 {
@@ -53,13 +53,25 @@ pub fn read_parquet(
         fields.push(arrow.Field.new(leaf.name, parquet.arrow_type(leaf)?, leaf.repetition == .Optional))
     }
     let schema = arrow.Schema.new(move fields)
+    // Every column of every row group is a task of its own.
+    let jobs: Vec<(u64, u64)> = []
+    for rg in 0..meta.row_groups.len() { for i in picked { jobs.push((rg, i)) } }
+    let done = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        let a: Option<arrow.Array> = try parquet.read_column(file, meta, j.0, j.1)
+        a
+    }
     let out: Vec<arrow.RecordBatch> = []
-    for rg in 0..meta.row_groups.len() {
-        let cols: Vec<arrow.Array> = []
-        for i in picked { cols.push(parquet.read_column(file, meta, rg, i)?) }
-        out.push(arrow.RecordBatch.with_row_count(
-            schema.clone(), move cols, meta.row_groups[rg].num_rows.to_u64(),
-        )?)
+    let cols: Vec<arrow.Array> = []
+    let rg: u64 = 0
+    for r in move done {
+        // A task can't pass on several kinds of error, so a failed column runs again here to raise its own.
+        cols.push(r ?? parquet.read_column(file, meta, rg, picked[cols.len()])?)
+        if cols.len() == picked.len() {
+            out.push(arrow.RecordBatch.with_row_count(
+                schema.clone(), std.mem.take(mut cols), meta.row_groups[rg].num_rows.to_u64(),
+            )?)
+            rg += 1
+        }
     }
     out
 }
