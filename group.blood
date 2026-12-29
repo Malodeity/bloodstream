@@ -282,7 +282,8 @@ priv fn group_piece(
     let none = Grouped { groups: 0, first_row: [], states: [] }
     if !force && too_varied(b, key_at) { return none }
     let first = group_chunk(b, key_at, plans, 0)
-    if !force && is_varied(first.0.len()) { return none }
+    // Even thousands of groups a piece leave far less to merge.
+    if !force && first.0.len() > CHUNK / 4 { return none }
     merge_parts(b, key_at, plans, group_chunks(b, key_at, plans, move first))?
 }
 
@@ -612,15 +613,29 @@ priv fn load_floats(col: arrow.Array, rows: [u64], base: u64, n: u64) -> Vec<u64
 
 @overflow(wrap)
 priv fn tally(ids: [u32], groups: u64) -> Vec<u64> {
+    if groups == 1 { return [ids.len()] }
     let out: Vec<u64> = Vec.filled(groups, 0)
     let dst: [u64] = out.slice_mut(0, groups)
     for i in 0..ids.len() { dst[ids[i].to_u64()] += 1 }
     out
 }
 
+@overflow(wrap)
 priv fn sum_floats(bits: [u64], ids: [u32], groups: u64) -> Vec<u64> {
     let out: Vec<u64> = Vec.filled(groups, 0)
     let sums: [u64] = out.slice_mut(0, groups)
+    if groups == 2 {
+        // One group and the spare one for nulls. Four sums side by side, so none waits for the last.
+        let part: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        let whole = ids.len() / 4 * 4
+        for j in 0..ids.len() / 4 {
+            let i = j * 4
+            for k in 0..4 { part[k] += std.f64.from_bits(bits[i + k] & (ids[i + k].to_u64() - 1)) }
+        }
+        for i in whole..ids.len() { part[0] += std.f64.from_bits(bits[i] & (ids[i].to_u64() - 1)) }
+        sums[0] = (part[0] + part[1] + part[2] + part[3]).to_bits()
+        return out
+    }
     for i in 0..ids.len() { add_float(mut sums, ids[i].to_u64(), std.f64.from_bits(bits[i])) }
     out
 }
@@ -634,17 +649,36 @@ priv fn sum_small(ords: [u64], ids: [u32], groups: u64, signed: bool) -> State {
     let a: Vec<u64> = Vec.filled(groups, 0)
     let sums: [u64] = a.slice_mut(0, groups)
     let flip = if signed { SIGN } else { 0 }
-    for i in 0..ids.len() { sums[ids[i].to_u64()] += ords[i] ^ flip }
+    if groups == 2 {
+        let sum: u64 = 0
+        for i in 0..ids.len() { sum += (ords[i] ^ flip) & (ids[i].to_u64() - 1) }
+        sums[0] = sum
+    } else {
+        for i in 0..ids.len() { sums[ids[i].to_u64()] += ords[i] ^ flip }
+    }
     let b: Vec<u64> = Vec.filled(groups, 0)
     if signed { for g in 0..groups { b[g] = sign_of(a[g]) } }
     State { a: move a, b: move b }
 }
 
+@overflow(wrap)
 priv fn sum_ints(ords: [u64], ids: [u32], groups: u64, signed: bool) -> State {
     let a: Vec<u64> = Vec.filled(groups, 0)
     let b: Vec<u64> = Vec.filled(groups, 0)
     let lo: [u64] = a.slice_mut(0, groups)
     let hi: [u64] = b.slice_mut(0, groups)
+    if groups == 2 {
+        let low: u64 = 0
+        let high: u64 = 0
+        for i in 0..ids.len() {
+            let v = (if signed { ords[i] ^ SIGN } else { ords[i] }) & (ids[i].to_u64() - 1)
+            low += v
+            high += (if low < v { 1 } else { 0 }) + if signed { sign_of(v) } else { 0 }
+        }
+        lo[0] = low
+        hi[0] = high
+        return State { a: move a, b: move b }
+    }
     for i in 0..ids.len() {
         let v = if signed { ords[i] ^ SIGN } else { ords[i] }
         add_wide(mut lo, mut hi, ids[i].to_u64(), v, if signed { sign_of(v) } else { 0 })
@@ -652,9 +686,16 @@ priv fn sum_ints(ords: [u64], ids: [u32], groups: u64, signed: bool) -> State {
     State { a: move a, b: move b }
 }
 
+@overflow(wrap)
 priv fn best_values(ords: [u64], ids: [u32], groups: u64, float: bool, max: bool) -> State {
     let a: Vec<u64> = Vec.filled(groups, 0)
     let top: [u64] = a.slice_mut(0, groups)
+    if groups == 2 {
+        let best: u64 = 0
+        for i in 0..ids.len() { best = higher(best, score(ords[i], float, max) & (ids[i].to_u64() - 1)) }
+        top[0] = best
+        return State { a: move a, b: [] }
+    }
     for i in 0..ids.len() {
         let g = ids[i].to_u64()
         top[g] = higher(top[g], score(ords[i], float, max))

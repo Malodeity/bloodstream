@@ -71,7 +71,9 @@ pub fn query(file: [u8], q: Query) -> arrow.RecordBatch needs { std.tasks.Tasks 
     let plan: Option<PiecePlan> = if small && groups.len() > 1 { .Some(plan_pieces(empty, q)?) } else { .None }
     let source = Source { file, meta, schema, check, coded: columns_to_code(q, schema) }
     if simple && groups.len() > 1 && q.sort.len() > 0 {
-        if q.limit is .Some(k) { if k < rows / groups.len() { groups = groups_with_top(source, move groups, wanted, q)? } }
+        if q.limit is .Some(k) {
+            if k < rows / groups.len() { return after_group(top_rows(source, groups, wanted, q, k)?, Query { select: q.select.clone() })? }
+        }
     }
     let batches: Vec<arrow.RecordBatch> = []
     let sums: Vec<Summary> = []
@@ -174,31 +176,86 @@ priv fn code_strings(a: arrow.Array) -> Option<parquet.Coded> needs { std.tasks.
     .Some(parquet.Coded { codes: .Primitive(move codes), names: gather(a, c.first_row, false)? })
 }
 
-/// The row groups that hold the first rows in sort order, found by reading only the sort columns.
-priv fn groups_with_top(src: Source, move groups: Vec<u64>, wanted: [u64], q: Query) -> Vec<u64> needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
-    let narrow: Vec<u64> = []
-    for i in wanted { for s in q.sort { if s.column == src.schema.fields[i].name { narrow.push(i); break } } }
-    if narrow.len() == wanted.len() { return groups }
+/// The first `k` matching rows in sort order. Only the sort columns are read in full, and the others
+/// just where a row made it.
+priv fn top_rows(src: Source, groups: [u64], wanted: [u64], q: Query, k: u64) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+    let sorts: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in wanted {
+        let is_sort = for s in q.sort { if s.column == src.schema.fields[i].name { break true } } else { false }
+        if is_sort { sorts.push(i) } else { rest.push(i) }
+    }
+    let done = std.tasks.par_map_dynamic(groups, 1) { g =>
+        let t: Option<Top> = try read_top(src, g, sorts, q.sort, k)
+        t
+    }
     let batches: Vec<arrow.RecordBatch> = []
+    let rows: Vec<Vec<u64>> = []
     let starts: Vec<u64> = [0]
-    let sorts = Query { sort: q.sort.clone(), limit: q.limit }
-    let shares = read_shares(src, groups, narrow, sorts, .Some(plan_pieces(arrow.RecordBatch.new_empty(src.schema.project(narrow)?)?, sorts)?))?
-    for s in move shares {
-        match s {
-            .Rows(b) => {
-                starts.push(starts[starts.len() - 1] + b.num_rows())
-                batches.push(b)
-            }
-            .Summed(_) => {}
+    // A task can't pass on several kinds of error, so a failed group runs again here to raise its own.
+    for t in move done {
+        let Top { batch, rows: at } = t ?? read_top(src, groups[rows.len()], sorts, q.sort, k)?
+        starts.push(starts[rows.len()] + at.len())
+        batches.push(move batch)
+        rows.push(move at)
+    }
+    let all = concat(batches)?
+    let winners = first_rows(all, q.sort, k)?
+    // The other columns come in file order, row group by row group.
+    let in_order = winners.clone()
+    in_order.sort()
+    let jobs: Vec<(u64, Vec<u64>)> = []
+    for w in in_order {
+        let g = first_above(starts, w) - 1
+        if jobs.len() == 0 || jobs[jobs.len() - 1].0 != groups[g] { jobs.push((groups[g], [])) }
+        let last = jobs.len() - 1
+        jobs[last].1.push(rows[g][w - starts[g]])
+    }
+    let found = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        let b: Option<arrow.RecordBatch> = try read_rows(src, j.0, rest, j.1)
+        b
+    }
+    let parts: Vec<arrow.RecordBatch> = []
+    for b in move found { parts.push(b ?? read_rows(src, jobs[parts.len()].0, rest, jobs[parts.len()].1)?) }
+    if parts.len() == 0 { return arrow.RecordBatch.new_empty(src.schema.project(wanted)?)? }
+    let others = concat(parts)?
+    let place: Vec<u64> = []
+    for w in winners { place.push(first_above(in_order, w) - 1) }
+    let cols: Vec<arrow.Array> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    for i in wanted {
+        if sorts.contains(i) {
+            cols.push(gather(all.column(a), winners, false)?)
+            a += 1
+        } else {
+            cols.push(gather(others.column(b), place, false)?)
+            b += 1
         }
     }
-    let hit: Vec<bool> = Vec.filled(groups.len(), false)
-    for r in first_rows(concat(batches)?, q.sort, q.limit ?? 0)? { hit[first_above(starts, r) - 1] = true }
-    // Keep one, for its columns.
-    hit[0] = true
-    let out: Vec<u64> = []
-    for i in 0..groups.len() { if hit[i] { out.push(groups[i]) } }
-    out
+    with_columns(src.schema.project(wanted)?, move cols, winners.len())?
+}
+
+/// The best rows of one row group, and where in it they are.
+priv struct Top {
+    priv batch: arrow.RecordBatch,
+    priv rows: Vec<u64>,
+}
+
+priv fn read_top(src: Source, group: u64, sorts: [u64], keys: [SortKey], k: u64) -> Top needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+    let m = read_matching(src, group, sorts, true)?
+    let best = first_rows(m.batch, keys, k)?
+    let rows: Vec<u64> = []
+    for r in best { rows.push(if m.rows.len() > 0 { m.rows[r] } else { r }) }
+    Top { batch: gather_batch(m.batch, best)?, rows: move rows }
+}
+
+/// The given rows of one row group.
+priv fn read_rows(src: Source, group: u64, at: [u64], rows: [u64]) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+    let got = read_columns(src, group, at, true)?
+    let cols: Vec<arrow.Array> = []
+    for i in 0..at.len() { cols.push(gather_named(got.arrays[i], got.names, i, rows)?) }
+    with_columns(src.schema.project(at)?, move cols, rows.len())?
 }
 
 priv fn read_shares(
@@ -223,8 +280,7 @@ priv fn read_share(
         let b = read_matching(src, group, wanted, true)?.batch
         let .Some(k) = q.limit else { return .Rows(b) }
         if k >= b.num_rows() || q.having is .Some(_) { return .Rows(b) }
-        if q.sort.len() == 0 { return .Rows(b.into_slice(0, k)?) }
-        return .Rows(gather_batch(b, first_rows(b, q.sort, k)?)?)
+        return .Rows(if q.sort.len() == 0 { b.into_slice(0, k)? } else { gather_batch(b, first_rows(b, q.sort, k)?)? })
     }
     let m = read_matching(src, group, wanted, false)?
     for i in 0..q.joins.len() {
@@ -267,10 +323,11 @@ priv fn columns_used(q: Query, schema: arrow.Schema) -> Vec<u64> {
 
 /// String columns to read as the file's own codes: those that are only filtered on, grouped by or returned.
 priv fn columns_to_code(q: Query, schema: arrow.Schema) -> Vec<u64> {
-    if q.filter is .None && q.group.len() == 0 { return [] }
+    if q.filter is .None && q.group.len() == 0 && q.limit is .None { return [] }
     let plain_names: Vec<str> = []
     for a in q.aggs { plain_names.push(a.column.clone()) }
-    for s in q.sort { plain_names.push(s.column.clone()) }
+    // After grouping, sorting only sees the groups.
+    if q.group.len() == 0 { for s in q.sort { plain_names.push(s.column.clone()) } }
     for j in q.joins { for s in j.left_on { plain_names.push(s.clone()) } }
     let out: Vec<u64> = []
     for i in 0..schema.num_fields() {
@@ -283,6 +340,8 @@ priv fn columns_to_code(q: Query, schema: arrow.Schema) -> Vec<u64> {
 priv struct Matched {
     priv batch: arrow.RecordBatch,
     priv names: Vec<Option<arrow.Array>>,
+    /// Where in the row group they are. Empty if all of it matches.
+    priv rows: Vec<u64> = [],
 }
 
 /// The matching rows of one row group. With `finished`, no column is left as codes.
@@ -340,7 +399,7 @@ priv fn read_matching(
             names.push(all_names[i].clone())
         }
     }
-    Matched { batch: with_columns(fields, move cols, rows.len())?, names: move names }
+    Matched { batch: with_columns(fields, move cols, rows.len())?, names: move names, rows: if whole { [] } else { rows.clone() } }
 }
 
 priv fn test_columns(t: Test, mut out: Vec<u64>) {
@@ -356,7 +415,7 @@ priv struct Loose {
     priv names: Vec<Option<arrow.Array>>,
 }
 
-priv fn read_columns(src: Source, group: u64, at: [u64], coded: bool) -> Loose needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+priv fn read_columns(src: Source, group: u64, at: [u64], coded: bool) -> Loose needs { std.tasks.Tasks } fails { parquet.Error, arrow.Error } {
     let done = std.tasks.par_map_dynamic(at, 1) { i =>
         let c: Option<OneColumn> = try read_one(src, group, i, coded)
         c
