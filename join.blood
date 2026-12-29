@@ -21,6 +21,11 @@ pub fn join(
     left_on: [str],
     right_on: [str],
     kind: JoinKind,
+) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } { join_for(left, right, left_on, right_on, kind, .None)? }
+
+/// [[join]], but columns not in `keep` come out as `Null` ones.
+priv fn join_for(
+    left: arrow.RecordBatch, right: arrow.RecordBatch, left_on: [str], right_on: [str], kind: JoinKind, keep: Option<Vec<str>>,
 ) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     if left_on.len() == 0 || left_on.len() != right_on.len() { fail Error.KeyMismatch }
     if left.num_rows() >= NO_CODE.to_u64() || right.num_rows() >= NO_CODE.to_u64() { fail arrow.Error.SizeLimit }
@@ -38,11 +43,15 @@ pub fn join(
 
     let fields: Vec<arrow.Field> = []
     let cols: Vec<arrow.Array> = []
-    if m.in_order {
-        let copies = std.tasks.par_map_dynamic(numbers(left.num_columns()), 1) { i => try left.column(i).slice(0, left.num_rows()) }
-        for c in move copies { cols.push(c?) }
-    } else {
-        for i in 0..left.num_columns() { cols.push(gather(left.column(i), m.left, false)?) }
+    let n = m.right.len()
+    let copies = std.tasks.par_map_dynamic(numbers(left.num_columns()), 1) { i =>
+        let whole = m.in_order && is_kept(keep, left.schema().fields[i].name)
+        let a: Option<arrow.Array> = if whole { try left.column(i).slice(0, n) } else { .Some(.Null(arrow.NullArray.new(n))) }
+        a
+    }
+    for c in move copies { cols.push(c ?? left.column(cols.len()).slice(0, n)?) }
+    if !m.in_order {
+        for i in 0..cols.len() { if is_kept(keep, left.schema().fields[i].name) { cols[i] = gather(left.column(i), m.left, false)? } }
     }
     for f in left.schema().fields { fields.push(f.clone()) }
     for i in 0..right.num_columns() {
@@ -50,11 +59,13 @@ pub fn join(
         let f = right.schema().fields[i].clone()
         while name_taken(fields, f.name) { f.name.push("_right") }
         if kind is .Left { f.nullable = true }
+        cols.push(if is_kept(keep, f.name) { gather(right.column(i), m.right, kind is .Left)? } else { arrow.Array.Null(arrow.NullArray.new(n)) })
         fields.push(move f)
-        cols.push(gather(right.column(i), m.right, kind is .Left)?)
     }
-    arrow.RecordBatch.with_row_count(arrow.Schema.new(move fields), move cols, m.right.len())?
+    with_columns(arrow.Schema.new(move fields), move cols, n)?
 }
+
+priv fn is_kept(keep: Option<Vec<str>>, name: str) -> bool { if keep is .Some(names) { names.contains(name) } else { true } }
 
 priv fn name_taken(fields: [arrow.Field], name: str) -> bool {
     for i in 0..fields.len() {

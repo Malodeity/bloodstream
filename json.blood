@@ -152,7 +152,9 @@ priv fn look(mut p: std.json.Pull, mut s: Shape, mut scratch: std.bytes.Bytes) f
             let hint: u64 = 0
             loop {
                 let k = if p.next_field_key_bytes(mut scratch)? is .Some(key) { member_at(s.names, key, hint) ?? {
-                    s.names.push(std.bytes.to_str(key) catch { _ => "" })
+                    // The parser has checked that it's UTF-8.
+                    let name: Option<str> = try std.bytes.to_str(key)
+                    s.names.push(name ?? "")
                     s.members.push(Shape {})
                     s.names.len() - 1
                 } } else { break }

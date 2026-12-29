@@ -32,6 +32,32 @@ priv fn gather_batch(b: arrow.RecordBatch, rows: [u64]) -> arrow.RecordBatch nee
     arrow.RecordBatch.with_row_count(b.schema().to_owned(), move cols, rows.len())?
 }
 
+/// [[gather]] with gaps for column `i` of a batch, giving strings where `names[i]` has them and the
+/// column only holds codes.
+priv fn gather_named(a: arrow.Array, names: [Option<arrow.Array>], i: u64, rows: [u64]) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    if i < names.len() && a is .Primitive(x) {
+        if names[i] is .Some(list) {
+            let ok = valid_rows(a, rows, 0, rows.len())
+            let codes = x.raw_values()
+            let at: Vec<u64> = Vec.filled(rows.len(), NO_ROW)
+            for k in 0..rows.len() { if ok[k] { at[k] = std.bytes.load_u32_le(codes, rows[k] * 4).to_u64() } }
+            return gather(list, at, true)?
+        }
+    }
+    gather(a, rows, true)?
+}
+
+/// A batch with the names in `schema` and the types that `cols` have.
+priv fn with_columns(schema: arrow.Schema, move cols: Vec<arrow.Array>, rows: u64) -> arrow.RecordBatch fails { arrow.Error } {
+    let fields: Vec<arrow.Field> = []
+    for i in 0..cols.len() {
+        let f = schema.fields[i].clone()
+        f.data_type = cols[i].data_type()
+        fields.push(move f)
+    }
+    arrow.RecordBatch.with_row_count(arrow.Schema.new(move fields), move cols, rows)?
+}
+
 /// Copy rows that are in range, or `NO_ROW` if `gaps` is set.
 priv fn gather(a: arrow.Array, rows: [u64], gaps: bool) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     let n = rows.len()
@@ -158,6 +184,13 @@ priv fn gather_fixed_run(src: [u8], width: u64, rows: [u64], mut dst: [u8]) {
             let r = rows[i]
             if r != NO_ROW { std.bytes.store_u32_le_slice(mut dst, i * 4, std.bytes.load_u32_le(src, r * 4)) }
         }
+    } else if width == 16 {
+        for i in 0..n {
+            let r = rows[i]
+            if r == NO_ROW { continue }
+            std.bytes.store_u64_le_slice(mut dst, i * 16, std.bytes.load_u64_le(src, r * 16))
+            std.bytes.store_u64_le_slice(mut dst, i * 16 + 8, std.bytes.load_u64_le(src, r * 16 + 8))
+        }
     } else {
         for i in 0..n {
             let r = rows[i]
@@ -262,10 +295,110 @@ pub fn concat(batches: [arrow.RecordBatch]) -> arrow.RecordBatch needs { std.tas
     arrow.RecordBatch.with_row_count(move schema, move cols, rows)?
 }
 
-priv fn concat_column(batches: [arrow.RecordBatch], c: u64, rows: u64) -> arrow.Array fails { Error, arrow.Error } {
+priv fn concat_column(batches: [arrow.RecordBatch], c: u64, rows: u64) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    if batches[0].column(c) is .Primitive(_) | .Binary(_) | .FixedSizeBinary(_) { return concat_flat(batches, c, rows)? }
     let parts: Vec<arrow.Array> = []
     for b in batches { parts.push(b.column(c).slice(0, b.num_rows())?) }
     concat_arrays(parts, rows, batches[0].schema().fields[c].name)?
+}
+
+/// How many bytes a flat array's values take.
+priv fn raw_len(a: arrow.Array) -> u64 {
+    match a {
+        .Primitive(x) => x.raw_values().len(),
+        .FixedSizeBinary(x) => x.raw_data().len(),
+        .Binary(x) => data_span(x).1 - data_span(x).0,
+        _ => 0,
+    }
+}
+
+/// Copy a flat array's bytes from `from` on into `dst`.
+priv fn copy_raw(a: arrow.Array, from: u64, mut dst: [u8]) {
+    let to = from + dst.len()
+    match a {
+        .Primitive(x) => { let _ = std.slice.copy_bytes(mut dst, x.raw_values()[from..to]) }
+        .FixedSizeBinary(x) => { let _ = std.slice.copy_bytes(mut dst, x.raw_data()[from..to]) }
+        .Binary(x) => {
+            let start = data_span(x).0
+            let _ = std.slice.copy_bytes(mut dst, x.data_bytes()[start + from..start + to])
+        }
+        _ => {}
+    }
+}
+
+/// Join column `c` of every batch, with all cores filling in the result at once.
+priv fn concat_flat(batches: [arrow.RecordBatch], c: u64, rows: u64) -> arrow.Array needs { std.tasks.Tasks } fails { arrow.Error } {
+    let starts: Vec<u64> = [0]
+    let byte_starts: Vec<u64> = [0]
+    let nulls: u64 = 0
+    for b in batches {
+        starts.push(starts[starts.len() - 1] + b.num_rows())
+        byte_starts.push(byte_starts[byte_starts.len() - 1] + raw_len(b.column(c)))
+        nulls += b.column(c).null_count()
+    }
+    let valid = arrow.NullBuffer.none(rows)
+    if nulls > 0 {
+        let bits: Vec<u8> = Vec.filled((rows + 7) / 8, 0)
+        std.tasks.par_for_chunks_mut(mut bits.slice_mut(0, (rows + 7) / 8), CHUNK / 8) { k, mut dst =>
+            for s in stretches(starts, k * CHUNK, chunk_end(k, rows)) {
+                let ok = valid_rows(batches[s.part].column(c), [], s.from, s.len)
+                let at = s.at - k * CHUNK
+                for i in 0..s.len { dst[(at + i) / 8] |= (if ok[i] { 1u8 } else { 0 }) << ((at + i) % 8).to_u8() }
+            }
+        }
+        valid = arrow.NullBuffer.from_buffer(buffer_of(move bits), 0, rows)?
+    }
+    let total = byte_starts[batches.len()]
+    let large = if batches[0].column(c) is .Binary(x) { x.is_large() } else { true }
+    if !large && total > std.i32.MAX.to_u64() { fail arrow.Error.IntegerOverflow }
+    let data: Vec<u8> = Vec.filled(total, 0)
+    std.tasks.par_for_chunks_mut(mut data.slice_mut(0, total), BLOCK) { k, mut dst =>
+        for s in stretches(byte_starts, k * BLOCK, k * BLOCK + dst.len()) {
+            let at = s.at - k * BLOCK
+            copy_raw(batches[s.part].column(c), s.from, mut dst[at..at + s.len])
+        }
+    }
+    match batches[0].column(c) {
+        .Primitive(x) => .Primitive(arrow.PrimitiveArray.from_parts(x.data_type().to_owned(), buffer_of(move data), move valid, 0, rows)?),
+        .FixedSizeBinary(x) => .FixedSizeBinary(arrow.FixedSizeBinaryArray.from_parts(x.byte_width().to_i32(), buffer_of(move data), move valid, 0, rows)?),
+        .Binary(x) => {
+            let w: u64 = if large { 8 } else { 4 }
+            let ends: Vec<u8> = Vec.filled((rows + 1) * w, 0)
+            std.tasks.par_for_chunks_mut(mut ends.slice_mut(w, (rows + 1) * w), CHUNK * w) { k, mut dst =>
+                for s in stretches(starts, k * CHUNK, chunk_end(k, rows)) {
+                    if batches[s.part].column(c) is .Binary(y) {
+                        let at = s.at - k * CHUNK
+                        shift_ends(bytes_column(y), s.from, s.len, data_span(y).0, byte_starts[s.part], mut dst[at * w..(at + s.len) * w])
+                    }
+                }
+            }
+            .Binary(arrow.BinaryArray.from_parts(binary_kind(x), buffer_of(move ends), buffer_of(move data), move valid, 0, rows)?)
+        }
+        _ => fail arrow.Error.TypeMismatch,
+    }
+}
+
+/// `len` items from `from` of one part, that belong at `at` of the whole.
+@derive(Copy)
+priv struct Stretch {
+    priv part: u64,
+    priv from: u64,
+    priv len: u64,
+    priv at: u64,
+}
+
+/// What makes up `from..to` when part `p` is `starts[p]..starts[p + 1]`.
+priv fn stretches(starts: [u64], from: u64, to: u64) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    let at = from
+    let p = first_above(starts, from) - 1
+    while at < to {
+        let stop = if starts[p + 1] < to { starts[p + 1] } else { to }
+        if stop > at { out.push(Stretch { part: p, from: at - starts[p], len: stop - at, at }) }
+        at = stop
+        p += 1
+    }
+    out
 }
 
 /// Join arrays of one type, `rows` long in all. `name` is for errors.
@@ -319,7 +452,7 @@ priv fn concat_arrays(parts: [arrow.Array], rows: u64, name: str) -> arrow.Array
             for a in parts {
                 if a is .Binary(x) {
                     let (from, to) = data_span(x)
-                    shift_ends(bytes_column(x), x.len(), from, data.len(), mut ends.slice_mut(at * width, (at + x.len()) * width))
+                    shift_ends(bytes_column(x), 0, x.len(), from, data.len(), mut ends.slice_mut(at * width, (at + x.len()) * width))
                     data.push_bytes(x.data_bytes()[from..to])
                     at += x.len()
                 }
@@ -367,13 +500,14 @@ priv fn data_span(x: arrow.BinaryArray) -> (u64, u64) {
     (bounds_of(bytes_column(x), 0).0, bounds_of(bytes_column(x), x.len() - 1).1)
 }
 
-/// Write the end offsets of `n` values, moved from starting at `from` to starting at `to`.
+/// Write the end offsets of `n` values after the first `skip`, moved from starting at `from` to
+/// starting at `to`.
 @overflow(wrap)
-priv fn shift_ends(col: BytesColumn, n: u64, from: u64, to: u64, mut dst: [u8]) {
+priv fn shift_ends(col: BytesColumn, skip: u64, n: u64, from: u64, to: u64, mut dst: [u8]) {
     if col.large {
-        for i in 0..n { std.bytes.store_u64_le_slice(mut dst, i * 8, bounds_of(col, i).1 - from + to) }
+        for i in 0..n { std.bytes.store_u64_le_slice(mut dst, i * 8, bounds_of(col, skip + i).1 - from + to) }
     } else {
-        for i in 0..n { std.bytes.store_u32_le_slice(mut dst, i * 4, (bounds_of(col, i).1 - from + to).to_u32()) }
+        for i in 0..n { std.bytes.store_u32_le_slice(mut dst, i * 4, (bounds_of(col, skip + i).1 - from + to).to_u32()) }
     }
 }
 

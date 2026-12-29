@@ -285,6 +285,8 @@ priv struct LeafData {
     priv values: arrow.Array,
     priv defs: Vec<u8>,
     priv reps: Vec<u8>,
+    /// The dictionary, if `values` holds codes.
+    priv names: Option<arrow.Array> = .None,
 }
 
 /// Decode column `col` of row group `rg` into an Arrow array.
@@ -297,19 +299,37 @@ pub fn read_column(
     if rg >= meta.row_groups.len() { fail Error.InvalidPage }
     let c = meta.columns.get_view(col) ?? { fail Error.InvalidPage }
     let rows = meta.row_groups[rg].num_rows.to_u64()
-    if c.shape is .Leaf(i) { return read_leaf(file, meta, rg, i)?.values }
+    if c.shape is .Leaf(i) { return read_leaf(file, meta, rg, i, false)?.values }
     let ids: Vec<u64> = []
     leaf_ids(c, mut ids)
     let done = std.tasks.par_map_dynamic(ids, 1) { i =>
-        let d: Option<LeafData> = try read_leaf(file, meta, rg, i)
+        let d: Option<LeafData> = try read_leaf(file, meta, rg, i, false)
         d
     }
     let leaves: Vec<LeafData> = []
     // A task can't pass on several kinds of error, so a failed leaf runs again here to raise its own.
-    for d in move done { leaves.push(d ?? read_leaf(file, meta, rg, ids[leaves.len()])?) }
+    for d in move done { leaves.push(d ?? read_leaf(file, meta, rg, ids[leaves.len()], false)?) }
     let a = assemble(meta, c, leaves, ids[0])?
     if a.len() != rows { fail Error.InvalidPage }
     a
+}
+
+/// A string column as the file's own dictionary codes, `Int32`, and the strings they stand for.
+pub struct Coded {
+    pub codes: arrow.Array,
+    pub names: arrow.Array,
+}
+
+/// [[read_column]] for strings that all come from one dictionary, which is much faster to filter and
+/// group by. `None` if the column isn't stored that way, or has nothing to gain from it.
+pub fn read_coded(file: [u8], meta: FileMetaData, rg: u64, col: u64) -> Option<Coded> fails { Error, arrow.Error } {
+    if rg >= meta.row_groups.len() || col >= meta.columns.len() { fail Error.InvalidPage }
+    let .Leaf(i) = meta.columns[col].shape else { return .None }
+    let leaf = meta.leaves.get_view(i) ?? { fail Error.InvalidPage }
+    if leaf.phys_type != .ByteArray || !(arrow_type(leaf)? is .Utf8 | .Binary) { return .None }
+    let d = read_leaf(file, meta, rg, i, true)?
+    let .Some(names) = d.names else { return .None }
+    .Some(Coded { codes: move d.values, names: move names })
 }
 
 /// The leaves in a column, which are always numbered in a row.
@@ -380,8 +400,9 @@ priv fn slots_of(c: Column, lead: LeafData) -> (arrow.NullBuffer, Vec<u8>) {
     (valid.finish(), move ends)
 }
 
-/// Decode leaf column `col` of row group `rg`.
-priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64) -> LeafData fails { Error, arrow.Error } {
+/// Decode leaf column `col` of row group `rg`. With `coded`, gives the codes of a string column and
+/// its dictionary, or no rows and no dictionary if [[read_coded]] can't use it.
+priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64, coded: bool) -> LeafData fails { Error, arrow.Error } {
     let group = meta.row_groups.get_view(rg) ?? { fail Error.InvalidPage }
     let leaf = meta.leaves.get_view(col) ?? { fail Error.InvalidPage }
     if group.columns[col].file_path is .Some(_) {
@@ -416,6 +437,9 @@ priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64) -> LeafData
     // Entries read, and the rows they make. These only differ inside lists.
     let read: u64 = 0
     let seen: u64 = 0
+    // Bytes to pass over at the start of `values`.
+    let skip: u64 = 0
+    let not_coded = LeafData { values: .Null(arrow.NullArray.new(0)), defs: [], reps: [] }
     while read < entries {
         let (hdr, b0, b1, _) = next_data_page(mut scan, chunk, cm.codec, raw_pt, width, entries - read, mut sc)?
         let body = chunk[b0..b1]
@@ -439,6 +463,12 @@ priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64) -> LeafData
             let end = at + pp.num_values * width
             if pp.all_valid && pp.encoding == .Plain {
                 if pp.num_values > pay.len() / width { fail Error.Truncated }
+                if pp.in_page_buf && !recoded && pp.num_values == entries {
+                    // The page is the whole column, so keep its buffer.
+                    skip = pp.val_start
+                    values = std.mem.take(mut sc.page_buf)
+                    continue
+                }
                 values.push_bytes(pay[0..pp.num_values * width])
             } else {
                 values.resize_u8(end, 0)
@@ -454,6 +484,10 @@ priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64) -> LeafData
                     }
                 }
             }
+        } else if coded {
+            let count = scan.dict_len ?? 0
+            if !(pp.encoding is .PlainDictionary | .RleDictionary) || scan.dict_gen != 1 || count * 2 > entries { return not_coded }
+            append_codes_page(pp, pay, count, sc.def_bits, mut sc.codes, mut values)?
         } else if pt == .Boolean {
             append_bool_page(pp, pay, sc.def_bits, mut sc.codes, mut bools)?
         } else {
@@ -468,22 +502,41 @@ priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64) -> LeafData
         valid.truncate((n + 7) / 8)
         arrow.NullBuffer.from_buffer(buffer_of(move valid), 0, n)?
     }
+    if coded {
+        if scan.dict_gen != 1 { return not_coded }
+        for end in sc.dict_str_off[1..sc.dict_str_off.len()] {
+            if end > 2_147_483_647 { fail Error.SizeLimit }
+            offsets.push_u32_le(end.to_u32())
+        }
+        let kind: arrow.BinaryKind = if dt is .Utf8 { .Utf8 } else { .Binary }
+        let count = sc.dict_str_off.len() - 1
+        let names = arrow.BinaryArray.from_parts(
+            kind, buffer_of(move offsets), buffer_of(std.mem.take(mut sc.dict_str_data)), arrow.NullBuffer.none(count), 0, count,
+        )?
+        let codes = arrow.PrimitiveArray.from_parts(.Int32, buffer_of(move values), move nulls, 0, n)?
+        return LeafData { values: .Primitive(move codes), defs: [], reps: [], names: .Some(.Binary(move names)) }
+    }
     let array = if dt is .Null {
         arrow.Array.Null(arrow.NullArray.new(n))
     } else if pt == .Boolean {
         arrow.Array.Boolean(arrow.BooleanArray.from_parts(bools.finish_buffer(), move nulls, 0, n)?)
     } else if dt is .Decimal128 { .. } {
-        let wide = if width > 0 { widen_decimals(values, width, pt == .FixedLenByteArray)? } else { join_decimals(offsets, values)? }
+        let wide = if width > 0 { widen_decimals(values[skip..values.len()], width, pt == .FixedLenByteArray)? } else { join_decimals(offsets, values)? }
         arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move dt, buffer_of(move wide), move nulls, 0, n)?)
     } else if pt == .ByteArray {
         let kind: arrow.BinaryKind = if dt is .Utf8 { .Utf8 } else { .Binary }
         arrow.Array.Binary(arrow.BinaryArray.from_parts(kind, buffer_of(move offsets), buffer_of(move values), move nulls, 0, n)?)
     } else if pt == .FixedLenByteArray {
-        arrow.Array.FixedSizeBinary(arrow.FixedSizeBinaryArray.from_parts(leaf.type_length, buffer_of(move values), move nulls, 0, n)?)
+        arrow.Array.FixedSizeBinary(arrow.FixedSizeBinaryArray.from_parts(leaf.type_length, buffer_of(move values).into_slice(skip, n * width)?, move nulls, 0, n)?)
     } else {
         let narrow = dt.primitive_byte_width() ?? width
-        if pt == .Int96 { values = join_int96(values) } else if narrow < width { values = narrow_ints(values, width, narrow) }
-        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move dt, buffer_of(move values), move nulls, 0, n)?)
+        if pt == .Int96 || narrow < width {
+            let src: [u8] = values[skip..values.len()]
+            let changed = if pt == .Int96 { join_int96(src) } else { narrow_ints(src, width, narrow) }
+            values = move changed
+            skip = 0
+        }
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move dt, buffer_of(move values).into_slice(skip, n * narrow)?, move nulls, 0, n)?)
     }
     LeafData { values: move array, defs: std.mem.take(mut sc.defs), reps: std.mem.take(mut sc.reps) }
 }
@@ -593,6 +646,22 @@ priv fn append_bool_page(
         fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
     }
     out.append_n(pp.num_values - next, false)
+}
+
+/// Append a page's dictionary codes, four bytes each. Nulls get zero.
+priv fn append_codes_page(
+    pp: PreparedPage, pay: [u8], dict_len: u64, def_bits: [u64], mut codes: Vec<u32>, mut values: Vec<u8>,
+) fails { Error } {
+    let at = values.len()
+    values.resize_u8(at + pp.num_values * 4, 0)
+    if pp.non_null == 0 { return }
+    decode_dict_codes(pay, pp.non_null, mut codes)?
+    let top: u32 = 0
+    for c in codes[0..pp.non_null] { top = if c > top { c } else { top } }
+    if top.to_u64() >= dict_len { fail .InvalidDictionary }
+    let dst: [u8] = values.slice_mut(at, at + pp.num_values * 4)
+    if pp.all_valid { for i in 0..pp.non_null { std.bytes.store_u32_le_slice(mut dst, i * 4, codes[i]) } }
+    else { for_each_valid(pp, def_bits) { row, v => std.bytes.store_u32_le_slice(mut dst, row * 4, codes[v]) } }
 }
 
 priv fn append_bytes_page(

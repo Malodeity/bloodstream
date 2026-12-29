@@ -47,18 +47,23 @@ priv fn byte_form(a: arrow.Array) -> Option<arrow.Array> needs { std.tasks.Tasks
     )?))
 }
 
-/// `b` with the columns `at` in their [[byte_form]], where they have one.
-priv fn with_byte_forms(b: arrow.RecordBatch, at: Vec<u64>) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { arrow.Error } {
+/// `b` with the columns `at` in their [[byte_form]] and none of the others. `None` if `b` will do.
+priv fn with_byte_forms(b: arrow.RecordBatch, at: Vec<u64>) -> Option<arrow.RecordBatch> needs { std.tasks.Tasks } fails { arrow.Error } {
     let n = b.num_rows()
+    let needed = for i in at { if has_byte_form(b.column(i)) { break true } } else { false }
+    if !needed { return .None }
     let fields: Vec<arrow.Field> = []
     let cols: Vec<arrow.Array> = []
     for i in 0..b.num_columns() {
-        let form: Option<arrow.Array> = if at.contains(i) { byte_form(b.column(i))? } else { .None }
-        let col = form ?? b.column(i).slice(0, n)?
+        let col = if at.contains(i) { byte_form(b.column(i))? ?? b.column(i).slice(0, n)? } else { arrow.Array.Null(arrow.NullArray.new(n)) }
         fields.push(arrow.Field.new("${i}", col.data_type(), true))
         cols.push(move col)
     }
-    arrow.RecordBatch.with_row_count(arrow.Schema.new(move fields), move cols, n)?
+    .Some(arrow.RecordBatch.with_row_count(arrow.Schema.new(move fields), move cols, n)?)
+}
+
+priv fn has_byte_form(a: arrow.Array) -> bool {
+    match a { .FixedSizeBinary(_) => true, .Primitive(x) => x.byte_width() == 16 && !is_narrow_decimal(x.data_type()), _ => false }
 }
 
 /// The low and high half of a decimal in [[byte_form]].

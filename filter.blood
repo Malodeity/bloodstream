@@ -33,7 +33,7 @@ pub fn when(column: str, op: Op, value: Value) -> Filter { .Compare { column: co
 
 /// The rows of `b` that `f` holds for, in order.
 pub fn filter_batch(b: arrow.RecordBatch, f: Filter) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
-    let rows = matching_rows(b, prepare(f, b.schema())?)
+    let rows = matching_rows(b, prepare(f, b.schema())?, [])
     if rows.len() == b.num_rows() { return b.slice(0, rows.len())? }
     gather_batch(b, rows)?
 }
@@ -188,12 +188,12 @@ priv fn parse_time(s: str) -> Option<(i64, i64)> {
     .Some((secs, ns - secs * 1_000_000_000))
 }
 
-/// The rows a test holds for, in order.
-priv fn matching_rows(b: arrow.RecordBatch, t: Test) -> Vec<u64> needs { std.tasks.Tasks } {
+/// The rows a test holds for, in order. `names[i]` has the strings if column `i` holds codes for them.
+priv fn matching_rows(b: arrow.RecordBatch, t: Test, names: [Option<arrow.Array>]) -> Vec<u64> needs { std.tasks.Tasks } {
     let n = b.num_rows()
     join_parts(std.tasks.par_map_dynamic(chunks(n), 1) { k =>
         let from = k * CHUNK
-        let keep = test_rows(b, t, from, chunk_end(k, n))
+        let keep = test_rows(b, t, names, from, chunk_end(k, n))
         // Write every row but only move on for those kept, so there's no branch to mispredict.
         let out: Vec<u64> = Vec.filled(keep.len() + 1, 0)
         let at: u64 = 0
@@ -208,7 +208,7 @@ priv fn matching_rows(b: arrow.RecordBatch, t: Test) -> Vec<u64> needs { std.tas
 
 /// Whether a test holds for each of rows `from..to`.
 @overflow(wrap)
-priv fn test_rows(b: arrow.RecordBatch, t: Test, from: u64, to: u64) -> Vec<bool> {
+priv fn test_rows(b: arrow.RecordBatch, t: Test, names: [Option<arrow.Array>], from: u64, to: u64) -> Vec<bool> {
     let n = to - from
     match t {
         .Numbers { at, span } => {
@@ -223,17 +223,15 @@ priv fn test_rows(b: arrow.RecordBatch, t: Test, from: u64, to: u64) -> Vec<bool
         .Bytes { at, op, value } => {
             let a = b.column(at)
             let out: Vec<bool> = if a.null_count() > 0 { valid_rows(a, [], from, n) } else { Vec.filled(n, true) }
-            if a is .Binary(x) {
-                let c = bytes_column(x)
-                let want: [u8] = value
-                if op is .Eq | .Ne {
-                    let same = op is .Eq
-                    for i in 0..n {
-                        let (p, q) = bounds_of(c, from + i)
-                        out[i] = out[i] && (q - p == want.len() && c.data[p..q].eq(want)) == same
+            if a is .Binary(x) { compare_bytes(bytes_column(x), from, op, value, mut out) }
+            if a is .Primitive(x) && at < names.len() {
+                if names[at] is .Some(list) {
+                    if list is .Binary(l) {
+                        let good: Vec<bool> = Vec.filled(l.len(), true)
+                        compare_bytes(bytes_column(l), 0, op, value, mut good)
+                        let codes = x.raw_values()
+                        for i in 0..n { if out[i] { out[i] = good[std.bytes.load_u32_le(codes, (from + i) * 4).to_u64()] } }
                     }
-                } else {
-                    for i in 0..n { out[i] = out[i] && holds(op, std.bytes.cmp(bytes_of(c, from + i), want)) }
                 }
             }
             out
@@ -260,7 +258,7 @@ priv fn test_rows(b: arrow.RecordBatch, t: Test, from: u64, to: u64) -> Vec<bool
         .All(ts) => {
             let out: Vec<bool> = Vec.filled(n, true)
             for u in ts {
-                let next = test_rows(b, u, from, to)
+                let next = test_rows(b, u, names, from, to)
                 for i in 0..n { out[i] = out[i] && next[i] }
             }
             out
@@ -268,11 +266,24 @@ priv fn test_rows(b: arrow.RecordBatch, t: Test, from: u64, to: u64) -> Vec<bool
         .Any(ts) => {
             let out: Vec<bool> = Vec.filled(n, false)
             for u in ts {
-                let next = test_rows(b, u, from, to)
+                let next = test_rows(b, u, names, from, to)
                 for i in 0..n { out[i] = out[i] || next[i] }
             }
             out
         }
+    }
+}
+
+/// Clear `out[i]` unless string `from + i` passes.
+priv fn compare_bytes(c: BytesColumn, from: u64, op: Op, want: [u8], mut out: Vec<bool>) {
+    if op is .Eq | .Ne {
+        let same = op is .Eq
+        for i in 0..out.len() {
+            let (p, q) = bounds_of(c, from + i)
+            out[i] = out[i] && (q - p == want.len() && c.data[p..q].eq(want)) == same
+        }
+    } else {
+        for i in 0..out.len() { out[i] = out[i] && holds(op, std.bytes.cmp(bytes_of(c, from + i), want)) }
     }
 }
 

@@ -37,26 +37,30 @@ pub fn group_by(
 ) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     let n = b.num_rows()
     if n >= NO_CODE.to_u64() { fail arrow.Error.SizeLimit }
-    let fields: Vec<arrow.Field> = []
-    let key_at: Vec<u64> = []
-    for k in keys {
-        let i = column_index(b, k)?
-        if !is_groupable(b.column(i)) { fail Error.UnsupportedType { column: k.clone() } }
-        fields.push(b.schema().fields[i].clone())
-        key_at.push(i)
-    }
+    let key_at = group_columns(b, keys)?
     let plans: Vec<Plan> = []
     let outputs: Vec<Output> = []
-    for a in aggs { outputs.push(plan_agg(b, a, keys.len() == 0, mut plans)?) }
+    for a in aggs { outputs.push(plan_agg(b, a, keys.len() == 0, false, mut plans)?) }
 
     // Totals run on columns that fit a number or are bytes. What comes out is taken from `b`.
-    let used: Vec<u64> = []
-    for i in key_at { used.push(i) }
-    for p in plans { if p.column != NO_ROW { used.push(p.column) } }
-    let s = with_byte_forms(b, used)?
-    let g = if keys.len() > 0 && n >= CHUNK * 2 && is_varied(number_rows(s, key_at, 0, CHUNK).first_row.len()) { group_split(s, key_at, plans)? }
-        else { group_chunks(s, key_at, plans)? }
+    let g = if with_byte_forms(b, columns_needed(key_at, plans))? is .Some(s) { group_all(s, key_at, plans)? }
+        else { group_all(b, key_at, plans)? }
+    finish_groups(b, key_at, aggs, plans, outputs, g)?
+}
+
+priv fn group_all(b: arrow.RecordBatch, key_at: [u64], plans: [Plan]) -> Grouped needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let first = group_chunk(b, key_at, plans, 0)
+    if key_at.len() > 0 && b.num_rows() >= CHUNK * 2 && is_varied(first.0.len()) { return group_split(b, key_at, plans)? }
+    merge_parts(b, key_at, plans, group_chunks(b, key_at, plans, move first))?
+}
+
+/// Look up the keys and turn the totals into columns.
+priv fn finish_groups(
+    b: arrow.RecordBatch, key_at: [u64], aggs: [Agg], plans: [Plan], outputs: [Output], g: Grouped,
+) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let fields: Vec<arrow.Field> = []
     let out: Vec<arrow.Array> = []
+    for i in key_at { fields.push(b.schema().fields[i].clone()) }
     for i in key_at { out.push(gather(b.column(i), g.first_row, false)?) }
     for i in 0..aggs.len() {
         let col = finish(b, aggs[i].op, plans[outputs[i].total], g.states, outputs[i])?
@@ -64,6 +68,16 @@ pub fn group_by(
         out.push(move col)
     }
     arrow.RecordBatch.with_row_count(arrow.Schema.new(move fields), move out, g.groups)?
+}
+
+priv fn group_columns(b: arrow.RecordBatch, keys: [str]) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    for k in keys {
+        let i = column_index(b, k)?
+        if !is_groupable(b.column(i)) { fail .UnsupportedType { column: k.clone() } }
+        out.push(i)
+    }
+    out
 }
 
 /// Each group's first row and running totals, in the order groups first appear.
@@ -116,12 +130,13 @@ priv fn is_groupable(a: arrow.Array) -> bool {
     a is .Primitive(_) | .Boolean(_) | .Binary(_) | .FixedSizeBinary(_)
 }
 
-/// Work out the totals an aggregate needs, adding any that `plans` doesn't have yet.
-priv fn plan_agg(b: arrow.RecordBatch, a: Agg, no_keys: bool, mut plans: Vec<Plan>) -> Output fails { Error } {
+/// Work out the totals an aggregate needs, adding any that `plans` doesn't have yet. With
+/// `may_have_nulls`, they also suit other batches like `b` that have nulls where it doesn't.
+priv fn plan_agg(b: arrow.RecordBatch, a: Agg, no_keys: bool, may_have_nulls: bool, mut plans: Vec<Plan>) -> Output fails { Error } {
     if a.op is .CountRows { return Output { total: plan_at(mut plans, Plan { column: NO_ROW, method: .Tally }), count: .None } }
     let column = column_index(b, a.column)?
     let col = b.column(column)
-    let has_nulls = col.null_count() > 0
+    let has_nulls = may_have_nulls || col.null_count() > 0
     let tally = Plan { column: if has_nulls { column } else { NO_ROW }, method: .Tally }
     if a.op is .Count { return Output { total: plan_at(mut plans, tally), count: .None } }
     let dt = col.data_type()
@@ -174,15 +189,30 @@ priv fn number_rows(b: arrow.RecordBatch, key_at: [u64], from: u64, to: u64) -> 
 /// [[exact_tags]] for a column that [[is_groupable]].
 priv fn tags_of(a: arrow.Array, from: u64, to: u64) -> Vec<u64> { exact_tags(a, from, to) ?? [] }
 
-/// Group and total each chunk on its own, in cache, then merge the chunks' groups.
-priv fn group_chunks(b: arrow.RecordBatch, key_at: [u64], plans: [Plan]) -> Grouped needs { std.tasks.Tasks } fails { Error, arrow.Error } {
-    let n = b.num_rows()
-    let parts = std.tasks.par_map_dynamic(chunks(n), 1) { k =>
-        let c = number_rows(b, key_at, k * CHUNK, chunk_end(k, n))
-        let states = total_up(b, plans, c.codes, [], k * CHUNK, c.first_row.len())
-        (c.first_row, states)
-    }
-    // Number the chunks' groups together by looking at one row of each.
+/// Group and total chunk `k` on its own, in cache. Gives the groups' first rows and totals.
+priv fn group_chunk(b: arrow.RecordBatch, key_at: [u64], plans: [Plan], k: u64) -> (Vec<u64>, Vec<State>) {
+    let c = number_rows(b, key_at, k * CHUNK, chunk_end(k, b.num_rows()))
+    let states = total_up(b, plans, c.codes, [], k * CHUNK, c.first_row.len(), [])
+    (c.first_row, move states)
+}
+
+/// [[group_chunk]] for every chunk, given what it returns for the first.
+priv fn group_chunks(
+    b: arrow.RecordBatch, key_at: [u64], plans: [Plan], move first: (Vec<u64>, Vec<State>),
+) -> Vec<(Vec<u64>, Vec<State>)> needs { std.tasks.Tasks } {
+    let rest = chunks(b.num_rows())
+    if rest.len() == 0 { return [] }
+    let parts: Vec<(Vec<u64>, Vec<State>)> = [move first]
+    let more = std.tasks.par_map_dynamic(rest[1..rest.len()], 1) { k => group_chunk(b, key_at, plans, k) }
+    for p in move more { parts.push(move p) }
+    parts
+}
+
+/// Merge groups found in different parts of `b`, given each part's first rows and totals.
+priv fn merge_parts(
+    b: arrow.RecordBatch, key_at: [u64], plans: [Plan], parts: [(Vec<u64>, Vec<State>)],
+) -> Grouped needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    // Number the parts' groups together by looking at one row of each.
     let rows: Vec<u64> = []
     let starts: Vec<u64> = []
     for p in parts {
@@ -201,6 +231,79 @@ priv fn group_chunks(b: arrow.RecordBatch, key_at: [u64], plans: [Plan]) -> Grou
     let first_row: Vec<u64> = []
     if key_at.len() > 0 { for i in merged.first_row { first_row.push(rows[i]) } }
     Grouped { groups, first_row: move first_row, states: move states }
+}
+
+/// One batch's groups and totals, cut loose from the batch.
+priv struct Summary {
+    /// A row for each group's keys, then the rows that hold its best strings.
+    priv rows: arrow.RecordBatch,
+    /// Best strings count rows of `rows`.
+    priv states: Vec<State>,
+    priv groups: u64,
+}
+
+/// Group and total one batch out of many, or `None` if that would hardly make it smaller. `force`
+/// does it anyway. For `names`, see [[matching_rows]]; only keys may hold codes.
+priv fn summarize(
+    b: arrow.RecordBatch, names: [Option<arrow.Array>], key_at: [u64], plans: [Plan], force: bool,
+) -> Option<Summary> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let g: Grouped = if with_byte_forms(b, columns_needed(key_at, plans))? is .Some(s) { group_piece(s, key_at, plans, force)? }
+        else { group_piece(b, key_at, plans, force)? }
+    if g.groups == 0 && b.num_rows() > 0 { return .None }
+    let rows = if key_at.len() > 0 { g.first_row.clone() } else { Vec.filled(g.groups, NO_ROW) }
+    for i in 0..plans.len() {
+        if !(plans[i].method is .BestBytes { .. }) { continue }
+        for k in 0..g.groups {
+            let r = g.states[i].b[k]
+            if r != NO_ROW { g.states[i].b[k] = rows.len() }
+            rows.push(r)
+        }
+    }
+    let used = columns_needed(key_at, plans)
+    let out: Vec<arrow.Array> = []
+    for i in 0..b.num_columns() {
+        out.push(if used.contains(i) { gather_named(b.column(i), names, i, rows)? } else { arrow.Array.Null(arrow.NullArray.new(rows.len())) })
+    }
+    .Some(Summary { rows: with_columns(b.schema(), move out, rows.len())?, states: std.mem.take(mut g.states), groups: g.groups })
+}
+
+/// Gives no groups if there are too many.
+priv fn group_piece(
+    b: arrow.RecordBatch, key_at: [u64], plans: [Plan], force: bool,
+) -> Grouped needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let first = group_chunk(b, key_at, plans, 0)
+    if !force && is_varied(first.0.len()) { return Grouped { groups: 0, first_row: [], states: [] } }
+    merge_parts(b, key_at, plans, group_chunks(b, key_at, plans, move first))?
+}
+
+priv fn columns_needed(key_at: [u64], plans: [Plan]) -> Vec<u64> {
+    let out = key_at.to_vec()
+    for p in plans { if p.column != NO_ROW { out.push(p.column) } }
+    out
+}
+
+/// Finish what [[summarize]] started, for all batches together.
+priv fn merge_summaries(
+    move parts: Vec<Summary>, key_at: [u64], aggs: [Agg], plans: [Plan], outputs: [Output],
+) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let batches: Vec<arrow.RecordBatch> = []
+    let totals: Vec<(Vec<u64>, Vec<State>)> = []
+    let at: u64 = 0
+    for p in move parts {
+        let rows: Vec<u64> = []
+        for g in 0..p.groups { rows.push(at + g) }
+        for i in 0..plans.len() {
+            if !(plans[i].method is .BestBytes { .. }) { continue }
+            for g in 0..p.groups { if p.states[i].b[g] != NO_ROW { p.states[i].b[g] += at } }
+        }
+        at += p.rows.num_rows()
+        batches.push(move p.rows)
+        totals.push((move rows, move p.states))
+    }
+    let b = concat(batches)?
+    let g = if with_byte_forms(b, columns_needed(key_at, plans))? is .Some(s) { merge_parts(s, key_at, plans, totals)? }
+        else { merge_parts(b, key_at, plans, totals)? }
+    finish_groups(b, key_at, aggs, plans, outputs, g)?
 }
 
 /// Number the keys found at `rows`. `first_row` counts positions in `rows`.
@@ -235,9 +338,40 @@ priv fn group_split(b: arrow.RecordBatch, key_at: [u64], plans: [Plan]) -> Group
             deal_tags(t.tags, t.extra, bytes, from)
         } else { deal_tags(tags_of(key, from, to), [], .None, from) }
     }
+    // Bring numbers along in the same order. Fetching them split by split would jump all over the column.
+    let carry: Vec<u64> = []
+    for p in plans {
+        if p.column == NO_ROW || p.method is .Tally || carry.contains(p.column) { continue }
+        if b.column(p.column) is .Primitive(_) { carry.push(p.column) }
+    }
+    let carried = std.tasks.par_map_dynamic(dealt, 1) { d =>
+        let out: Vec<Vec<u8>> = []
+        for c in carry {
+            if b.column(c) is .Primitive(x) {
+                let size = d.rows.len() * x.byte_width()
+                let own: Vec<u8> = Vec.filled(size, 0)
+                gather_fixed_run(x.raw_values(), x.byte_width(), d.rows, mut own.slice_mut(0, size))
+                out.push(move own)
+            }
+        }
+        out
+    }
     let parts = std.tasks.par_map_dynamic(numbers(SPLIT_COUNT), 1) { s =>
         let c = number_split(dealt, s, bytes)
-        let states = total_up(b, plans, c.keys.codes, c.rows, 0, c.keys.first_row.len())
+        let near: Vec<Near> = []
+        for i in 0..carry.len() {
+            if b.column(carry[i]) is .Primitive(x) {
+                let w = x.byte_width()
+                let own: Vec<u8> = []
+                own.reserve_u8(c.rows.len() * w)
+                for k in 0..dealt.len() { own.push_bytes(carried[k][i][dealt[k].starts[s] * w..dealt[k].starts[s + 1] * w]) }
+                let a: Option<arrow.PrimitiveArray> = try arrow.PrimitiveArray.from_parts(
+                    x.data_type().to_owned(), buffer_of(move own), arrow.NullBuffer.none(c.rows.len()), 0, c.rows.len(),
+                )
+                if a is .Some(p) { near.push(Near { column: carry[i], values: .Primitive(p) }) }
+            }
+        }
+        let states = total_up(b, plans, c.keys.codes, c.rows, 0, c.keys.first_row.len(), near)
         (c.keys.first_row, states)
     }
     // Put groups back in the order they first appear.
@@ -283,9 +417,27 @@ priv fn pick(parts: [(Vec<u64>, Vec<State>)], seen: [(Vec<u64>, Vec<u64>)], i: u
     })
 }
 
+/// A column's values for just the rows at hand, in their order. Leaves out which are null.
+priv struct Near {
+    priv column: u64,
+    priv values: arrow.Array,
+}
+
+/// [[load_ordinals]] from `near` if it has the column.
+priv fn ordinals_near(b: arrow.RecordBatch, column: u64, near: [Near], rows: [u64], base: u64, n: u64) -> Vec<u64> {
+    for c in near { if c.column == column { return load_ordinals(c.values, [], 0, n) } }
+    load_ordinals(b.column(column), rows, base, n)
+}
+
+/// [[load_floats]] from `near` if it has the column.
+priv fn floats_near(b: arrow.RecordBatch, column: u64, near: [Near], rows: [u64], base: u64, n: u64) -> Vec<u64> {
+    for c in near { if c.column == column { return load_floats(c.values, [], 0, n) } }
+    load_floats(b.column(column), rows, base, n)
+}
+
 /// Total up every plan over one piece of the batch. Row `i` of the piece belongs to group `ids[i]`
 /// and is row `rows[i]` of the batch, or `base + i` when `rows` is empty.
-priv fn total_up(b: arrow.RecordBatch, plans: [Plan], ids: [u32], rows: [u64], base: u64, groups: u64) -> Vec<State> {
+priv fn total_up(b: arrow.RecordBatch, plans: [Plan], ids: [u32], rows: [u64], base: u64, groups: u64, near: [Near]) -> Vec<State> {
     let out: Vec<State> = []
     // Plans for the same column share what's loaded here. They're usually next to each other.
     let loaded: Option<u64> = .None
@@ -296,12 +448,19 @@ priv fn total_up(b: arrow.RecordBatch, plans: [Plan], ids: [u32], rows: [u64], b
             continue
         }
         let col = b.column(p.column)
+        if p.method is .Tally && col.null_count() == 0 {
+            let same: Option<u64> = for i in 0..out.len() {
+                if plans[i].method is .Tally && (plans[i].column == NO_ROW || b.column(plans[i].column).null_count() == 0) { break .Some(i) }
+            } else { .None }
+            out.push(State { a: if same is .Some(i) { out[i].a.clone() } else { tally(ids, groups) }, b: [] })
+            continue
+        }
         if loaded != .Some(p.column) {
             values = Values { ids: spare_nulls(col, ids, rows, base, groups), ords: [], bits: [], wide: [] }
             loaded = .Some(p.column)
             if summed_together(plans, p.column) {
-                values.bits = load_floats(col, rows, base, ids.len())
-                values.ords = load_ordinals(col, rows, base, ids.len())
+                values.bits = floats_near(b, p.column, near, rows, base, ids.len())
+                values.ords = ordinals_near(b, p.column, near, rows, base, ids.len())
                 let used: [u32] = if col.null_count() > 0 { values.ids } else { ids }
                 let wide = sum_up(values.bits, values.ords, used, groups + 1, col.data_type() is .Float32 | .Float64)
                 values.wide = move wide
@@ -324,15 +483,15 @@ priv fn total_up(b: arrow.RecordBatch, plans: [Plan], ids: [u32], rows: [u64], b
         match p.method {
             .Tally => out.push(State { a: tally(used, groups + 1), b: [] }),
             .Floats => {
-                if values.bits.len() == 0 { values.bits = load_floats(col, rows, base, ids.len()) }
+                if values.bits.len() == 0 { values.bits = floats_near(b, p.column, near, rows, base, ids.len()) }
                 out.push(State { a: sum_floats(values.bits, used, groups + 1), b: [] })
             }
             .Ints { signed } => {
-                if values.ords.len() == 0 { values.ords = load_ordinals(col, rows, base, ids.len()) }
+                if values.ords.len() == 0 { values.ords = ordinals_near(b, p.column, near, rows, base, ids.len()) }
                 out.push(sum_ints(values.ords, used, groups + 1, signed))
             }
             .Best { float, max } => {
-                if values.ords.len() == 0 { values.ords = load_ordinals(col, rows, base, ids.len()) }
+                if values.ords.len() == 0 { values.ords = ordinals_near(b, p.column, near, rows, base, ids.len()) }
                 out.push(best_values(values.ords, used, groups + 1, float, max))
             }
             .Decimals => out.push(sum_decimals(col, used, rows, base, groups + 1)),
