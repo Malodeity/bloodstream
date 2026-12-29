@@ -23,10 +23,8 @@ pub fn read_schema(file: [u8]) -> arrow.Schema fails { parquet.Error } {
 }
 
 priv fn schema_of(meta: parquet.FileMetaData) -> arrow.Schema fails { parquet.Error } {
-    let fields: Vec<arrow.Field> = Vec.with_capacity(meta.leaves.len())
-    for leaf in meta.leaves {
-        fields.push(arrow.Field.new(leaf.name, parquet.arrow_type(leaf)?, leaf.repetition == .Optional))
-    }
+    let fields: Vec<arrow.Field> = Vec.with_capacity(meta.columns.len())
+    for c in meta.columns { fields.push(parquet.arrow_field(meta, c)?) }
     arrow.Schema.new(move fields)
 }
 
@@ -41,18 +39,17 @@ pub fn read_parquet(
     let meta = parquet.read_metadata(file)?
     let picked: Vec<u64> = []
     if columns.len() == 0 {
-        for i in 0..meta.leaves.len() { picked.push(i) }
+        for i in 0..meta.columns.len() { picked.push(i) }
     }
     for name in columns {
-        let at = for i in 0..meta.leaves.len() {
-            if meta.leaves[i].name == name { break i }
+        let at = for i in 0..meta.columns.len() {
+            if meta.columns[i].name == name { break i }
         } else { fail Error.ColumnNotFound { name: name.clone() } }
         picked.push(at)
     }
     let fields: Vec<arrow.Field> = []
     for i in picked {
-        let leaf = meta.leaves.get_view(i) ?? { fail parquet.Error.InvalidPage }
-        fields.push(arrow.Field.new(leaf.name, parquet.arrow_type(leaf)?, leaf.repetition == .Optional))
+        fields.push(parquet.arrow_field(meta, meta.columns.get_view(i) ?? { fail parquet.Error.InvalidPage })?)
     }
     let schema = arrow.Schema.new(move fields)
     // Every column of every row group is a task of its own.

@@ -7,7 +7,7 @@ pub enum AggOp {
     Count,
     /// Number of rows. Ignores `column`.
     CountRows,
-    /// `Int64`, `UInt64` or `Float64`, by input type. Fails with `Overflow` rather than wrapping.
+    /// `Int64`, `UInt64`, `Float64` or a decimal of 38 digits, by input type. Fails with `Overflow` rather than wrapping.
     Sum,
     /// Always `Float64`.
     Mean,
@@ -49,8 +49,13 @@ pub fn group_by(
     let outputs: Vec<Output> = []
     for a in aggs { outputs.push(plan_agg(b, a, keys.len() == 0, mut plans)?) }
 
-    let g = if keys.len() > 0 && n >= CHUNK * 2 && is_varied(number_rows(b, key_at, 0, CHUNK).first_row.len()) { group_split(b, key_at, plans)? }
-        else { group_chunks(b, key_at, plans)? }
+    // Totals run on columns that fit a number or are bytes. What comes out is taken from `b`.
+    let used: Vec<u64> = []
+    for i in key_at { used.push(i) }
+    for p in plans { if p.column != NO_ROW { used.push(p.column) } }
+    let s = with_byte_forms(b, used)?
+    let g = if keys.len() > 0 && n >= CHUNK * 2 && is_varied(number_rows(s, key_at, 0, CHUNK).first_row.len()) { group_split(s, key_at, plans)? }
+        else { group_chunks(s, key_at, plans)? }
     let out: Vec<arrow.Array> = []
     for i in key_at { out.push(gather(b.column(i), g.first_row, false)?) }
     for i in 0..aggs.len() {
@@ -74,6 +79,8 @@ priv struct Output {
     priv total: u64,
     /// The count of values, if some group may have none or a mean needs it.
     priv count: Option<u64>,
+    /// A rough sum, to tell if a decimal one went past 128 bits.
+    priv rough: Option<u64> = .None,
 }
 
 /// How to total up one aggregate.
@@ -83,6 +90,8 @@ priv enum Method {
     Tally,
     /// 128-bit integer total: low half in `a`, high half in `b`.
     Ints { signed: bool },
+    /// [[Ints]] for decimals in [[byte_form]].
+    Decimals,
     /// `f64` total, as bits in `a`.
     Floats,
     /// Best [[score]] so far, in `a`.
@@ -104,7 +113,7 @@ priv struct State {
 }
 
 priv fn is_groupable(a: arrow.Array) -> bool {
-    match a { .Primitive(x) => x.byte_width() <= 8, .Boolean(_) => true, .Binary(_) => true, _ => false }
+    a is .Primitive(_) | .Boolean(_) | .Binary(_) | .FixedSizeBinary(_)
 }
 
 /// Work out the totals an aggregate needs, adding any that `plans` doesn't have yet.
@@ -116,20 +125,22 @@ priv fn plan_agg(b: arrow.RecordBatch, a: Agg, no_keys: bool, mut plans: Vec<Pla
     let tally = Plan { column: if has_nulls { column } else { NO_ROW }, method: .Tally }
     if a.op is .Count { return Output { total: plan_at(mut plans, tally), count: .None } }
     let dt = col.data_type()
-    let signed = dt is .Int8 | .Int16 | .Int32 | .Int64
+    let wide = !is_narrow_decimal(dt) && (dt is .Decimal128 { .. } | .FixedSizeBinary { .. })
+    let signed = dt is .Int8 | .Int16 | .Int32 | .Int64 | .Decimal128 { .. }
     let unsigned = dt is .UInt8 | .UInt16 | .UInt32 | .UInt64
     let float = dt is .Float32 | .Float64
     let is_max = a.op is .Max
     if a.op is .Min | .Max {
         if !is_groupable(col) { fail .UnsupportedType { column: a.column.clone() } }
-        if col is .Binary(_) { return Output { total: plan_at(mut plans, Plan { column, method: .BestBytes { max: is_max } }), count: .None } }
+        if col is .Binary(_) || wide { return Output { total: plan_at(mut plans, Plan { column, method: .BestBytes { max: is_max } }), count: .None } }
         let count: Option<u64> = if has_nulls || no_keys { .Some(plan_at(mut plans, tally)) } else { .None }
         return Output { total: plan_at(mut plans, Plan { column, method: .Best { float, max: is_max } }), count }
     }
     if !signed && !unsigned && !float { fail .UnsupportedType { column: a.column.clone() } }
-    let method: Method = if float || a.op is .Mean { .Floats } else { .Ints { signed } }
+    let method: Method = if wide { .Decimals } else if float || (a.op is .Mean && !(dt is .Decimal128 { .. })) { .Floats } else { .Ints { signed } }
+    let rough: Option<u64> = if method is .Decimals { .Some(plan_at(mut plans, Plan { column, method: .Floats })) } else { .None }
     let count: Option<u64> = if has_nulls || no_keys || a.op is .Mean { .Some(plan_at(mut plans, tally)) } else { .None }
-    Output { total: plan_at(mut plans, Plan { column, method }), count }
+    Output { total: plan_at(mut plans, Plan { column, method }), count, rough }
 }
 
 priv fn plan_at(mut plans: Vec<Plan>, p: Plan) -> u64 {
@@ -324,6 +335,7 @@ priv fn total_up(b: arrow.RecordBatch, plans: [Plan], ids: [u32], rows: [u64], b
                 if values.ords.len() == 0 { values.ords = load_ordinals(col, rows, base, ids.len()) }
                 out.push(best_values(values.ords, used, groups + 1, float, max))
             }
+            .Decimals => out.push(sum_decimals(col, used, rows, base, groups + 1)),
             .BestBytes { max } => out.push(best_strings(col, used, rows, base, groups + 1, max)),
         }
     }
@@ -399,8 +411,16 @@ priv fn load_floats(col: arrow.Array, rows: [u64], base: u64, n: u64) -> Vec<u64
             return out
         }
     }
+    if col is .Binary(x) {
+        let c = bytes_column(x)
+        for i in 0..n {
+            let (lo, hi) = decimal_in(bytes_of(c, if rows.len() > 0 { rows[i] } else { base + i }))
+            dst[i] = decimal_to_f64(lo, hi).to_bits()
+        }
+        return out
+    }
     let ords = load_ordinals(col, rows, base, n)
-    let signed = dt is .Int8 | .Int16 | .Int32 | .Int64
+    let signed = dt is .Int8 | .Int16 | .Int32 | .Int64 | .Decimal128 { .. }
     for i in 0..n { dst[i] = (if signed { (ords[i] ^ SIGN).to_i64().to_f64() } else { ords[i].to_f64() }).to_bits() }
     out
 }
@@ -493,6 +513,20 @@ priv fn best_strings(col: arrow.Array, ids: [u32], rows: [u64], base: u64, group
     State { a: [], b: move best }
 }
 
+/// 128-bit sums of decimals in [[byte_form]].
+priv fn sum_decimals(col: arrow.Array, ids: [u32], rows: [u64], base: u64, groups: u64) -> State {
+    let lo: Vec<u64> = Vec.filled(groups, 0)
+    let hi: Vec<u64> = Vec.filled(groups, 0)
+    if col is .Binary(x) {
+        let c = bytes_column(x)
+        for i in 0..ids.len() {
+            let (l, h) = decimal_in(bytes_of(c, if rows.len() > 0 { rows[i] } else { base + i }))
+            add_wide(mut lo.slice_mut(0, groups), mut hi.slice_mut(0, groups), ids[i].to_u64(), l, h)
+        }
+    }
+    State { a: move lo, b: move hi }
+}
+
 priv fn empty_state(p: Plan, groups: u64) -> State {
     State {
         a: Vec.filled(groups, 0),
@@ -509,7 +543,7 @@ priv fn merge(b: arrow.RecordBatch, p: Plan, mut t: State, part: State, map: [u3
     match p.method {
         .Tally => { for g in 0..map.len() { a[map[g].to_u64()] += part.a[g] } }
         .Floats => { for g in 0..map.len() { add_float(mut a, map[g].to_u64(), std.f64.from_bits(part.a[g])) } }
-        .Ints { .. } => { for g in 0..map.len() { add_wide(mut a, mut more, map[g].to_u64(), part.a[g], part.b[g]) } }
+        .Ints { .. } | .Decimals => { for g in 0..map.len() { add_wide(mut a, mut more, map[g].to_u64(), part.a[g], part.b[g]) } }
         .Best { .. } => { for g in 0..map.len() { a[map[g].to_u64()] = higher(a[map[g].to_u64()], part.a[g]) } }
         .BestBytes { max } => {
             if b.column(p.column) is .Binary(x) {
@@ -550,6 +584,30 @@ priv fn finish(b: arrow.RecordBatch, op: AggOp, p: Plan, states: [State], o: Out
             }
             column_of(.Float64, means, counts)?
         }
+        .Ints { .. } | .Decimals if b.column(p.column).data_type() is .Decimal128 { .. } => {
+            if o.rough is .Some(r) {
+                for v in states[r].a { if std.f64.from_bits(v).abs() > 1.1e38 { fail Error.Overflow } }
+            }
+            let n = s.a.len()
+            let out: Vec<u8> = Vec.filled(n * 16, 0)
+            let dst: [u8] = out.slice_mut(0, n * 16)
+            for g in 0..n {
+                if is_too_wide(s.a[g], s.b[g]) { fail Error.Overflow }
+                std.bytes.store_u64_le_slice(mut dst, g * 16, s.a[g])
+                std.bytes.store_u64_le_slice(mut dst, g * 16 + 8, s.b[g])
+            }
+            let scale: i8 = if b.column(p.column).data_type() is .Decimal128 { scale, .. } { scale } else { 0 }
+            if op is .Mean {
+                let one = ten_to(scale)
+                let means: Vec<u64> = []
+                for g in 0..n { means.push((decimal_to_f64(s.a[g], s.b[g]) / counts[g].to_f64() / one).to_bits()) }
+                return column_of(.Float64, means, counts)?
+            }
+            arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(
+                .Decimal128 { precision: 38, scale }, buffer_of(move out), nulls_of(counts, n), 0, n,
+            )?)
+        }
+        .Decimals => fail Error.UnsupportedType { column: b.schema().fields[p.column].name.clone() },
         .Ints { signed } => {
             for g in 0..s.a.len() { if s.b[g] != (if signed { sign_of(s.a[g]) } else { 0 }) { fail Error.Overflow } }
             column_of(if signed { .Int64 } else { .UInt64 }, s.a, counts)?
@@ -566,6 +624,12 @@ priv fn column_of(move dt: arrow.DataType, values: [u64], counts: [u64]) -> arro
     std.tasks.par_for_chunks_mut(mut out.slice_mut(0, n * w), CHUNK * w) { k, mut dst =>
         let src: [u64] = values[k * CHUNK..chunk_end(k, n)]
         if w == 8 { for i in 0..src.len() { std.bytes.store_u64_le_slice(mut dst, i * 8, src[i]) } }
+        else if w == 16 {
+            for i in 0..src.len() {
+                std.bytes.store_u64_le_slice(mut dst, i * 16, src[i])
+                std.bytes.store_u64_le_slice(mut dst, i * 16 + 8, sign_of(src[i]))
+            }
+        }
         else { for i in 0..src.len() { for j in 0..w { dst[i * w + j] = ((src[i] >> (j * 8)) & 255).to_u8() } } }
     }
     arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move dt, buffer_of(move out), nulls_of(counts, n), 0, n)?)

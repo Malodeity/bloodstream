@@ -54,8 +54,68 @@ priv fn gather(a: arrow.Array, rows: [u64], gaps: bool) -> arrow.Array needs { s
                 binary_kind(x), buffer_of(move offsets), buffer_of(move data), move nulls, 0, n,
             )?)
         }
+        .Null(_) => arrow.Array.Null(arrow.NullArray.new(n)),
+        .FixedSizeBinary(x) => {
+            let out = gather_fixed(x.raw_data(), x.byte_width(), rows)
+            arrow.Array.FixedSizeBinary(arrow.FixedSizeBinaryArray.from_parts(x.byte_width().to_i32(), buffer_of(move out), move nulls, 0, n)?)
+        }
+        .Struct(x) => {
+            let cols: Vec<arrow.Array> = []
+            for i in 0..x.num_fields() { cols.push(gather(x.column(i), rows, gaps)?) }
+            arrow.Array.Struct(arrow.StructArray.from_parts(owned_fields(x.fields()), move cols, move nulls, n)?)
+        }
+        .List(x) => {
+            let (offsets, inner) = gather_ranges(x, rows)?
+            let values = gather(x.values(), inner, false)?
+            arrow.Array.List(arrow.ListArray.from_parts(
+                x.item_field().to_owned(), x.is_large(), buffer_of(move offsets), move values, move nulls, 0, n,
+            )?)
+        }
         _ => fail Error.UnsupportedType { column: "" },
     }
+}
+
+priv fn owned_fields(fs: [arrow.Field]) -> Vec<arrow.Field> {
+    let out: Vec<arrow.Field> = []
+    for f in fs { out.push(f.clone()) }
+    out
+}
+
+/// The offsets for the gathered lists, and which rows of the elements they hold.
+priv fn gather_ranges(x: arrow.ListArray, rows: [u64]) -> (Vec<u8>, Vec<u64>) needs { std.tasks.Tasks } fails { arrow.Error } {
+    let n = rows.len()
+    let inner = join_parts(std.tasks.par_map_dynamic(chunks(n), 1) { k =>
+        let own: Vec<u64> = []
+        for r in rows[k * CHUNK..chunk_end(k, n)] {
+            let (from, to) = range_at(x, r)
+            for i in from..to { own.push(i) }
+        }
+        own
+    })
+    if !x.is_large() && inner.len() > std.i32.MAX.to_u64() { fail arrow.Error.IntegerOverflow }
+    let ends: Vec<u64> = Vec.with_capacity(n)
+    let end: u64 = 0
+    for r in rows {
+        let (from, to) = range_at(x, r)
+        end += to - from
+        ends.push(end)
+    }
+    (offsets_from(ends, x.is_large()), move inner)
+}
+
+/// Where a list's elements are. Missing and null ones have none.
+priv fn range_at(x: arrow.ListArray, r: u64) -> (u64, u64) {
+    if r == NO_ROW || !x.is_valid(r) { (0, 0) } else { x.value_range(r) }
+}
+
+/// An Arrow offsets buffer: a zero, then `ends`.
+priv fn offsets_from(ends: [u64], large: bool) -> Vec<u8> {
+    let w: u64 = if large { 8 } else { 4 }
+    let out: Vec<u8> = Vec.filled((ends.len() + 1) * w, 0)
+    let dst: [u8] = out.slice_mut(w, (ends.len() + 1) * w)
+    if large { for i in 0..ends.len() { std.bytes.store_u64_le_slice(mut dst, i * 8, ends[i]) } }
+    else { for i in 0..ends.len() { std.bytes.store_u32_le_slice(mut dst, i * 4, ends[i].to_u32()) } }
+    out
 }
 
 priv fn has_no_row(rows: [u64]) -> bool {
@@ -203,9 +263,15 @@ pub fn concat(batches: [arrow.RecordBatch]) -> arrow.RecordBatch needs { std.tas
 }
 
 priv fn concat_column(batches: [arrow.RecordBatch], c: u64, rows: u64) -> arrow.Array fails { Error, arrow.Error } {
+    let parts: Vec<arrow.Array> = []
+    for b in batches { parts.push(b.column(c).slice(0, b.num_rows())?) }
+    concat_arrays(parts, rows, batches[0].schema().fields[c].name)?
+}
+
+/// Join arrays of one type, `rows` long in all. `name` is for errors.
+priv fn concat_arrays(parts: [arrow.Array], rows: u64, name: str) -> arrow.Array fails { Error, arrow.Error } {
     let nulls = arrow.NullBuilder.new()
-    for b in batches {
-        let a = b.column(c)
+    for a in parts {
         if a.null_count() == 0 {
             nulls.append_n_valid(a.len())
         } else {
@@ -215,33 +281,43 @@ priv fn concat_column(batches: [arrow.RecordBatch], c: u64, rows: u64) -> arrow.
         }
     }
     let nulls = nulls.finish()
-    match batches[0].column(c) {
+    match parts[0] {
+        .Null(_) => arrow.Array.Null(arrow.NullArray.new(rows)),
         .Boolean(_) => {
             let bits = arrow.BitmapBuilder.with_capacity(rows)
-            for b in batches {
-                if b.column(c) is .Boolean(x) { for i in 0..x.len() { bits.append(x.value(i)) } }
+            for a in parts {
+                if a is .Boolean(x) { for i in 0..x.len() { bits.append(x.value(i)) } }
             }
             arrow.Array.Boolean(arrow.BooleanArray.from_parts(bits.finish_buffer(), move nulls, 0, rows)?)
         }
         .Primitive(first) => {
             let out: Vec<u8> = Vec.with_capacity(rows * first.byte_width())
-            for b in batches {
-                if b.column(c) is .Primitive(x) { out.push_bytes(x.raw_values()) }
+            for a in parts {
+                if a is .Primitive(x) { out.push_bytes(x.raw_values()) }
             }
             arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(
                 first.data_type().to_owned(), buffer_of(move out), move nulls, 0, rows,
             )?)
         }
+        .FixedSizeBinary(first) => {
+            let out: Vec<u8> = Vec.with_capacity(rows * first.byte_width())
+            for a in parts {
+                if a is .FixedSizeBinary(x) { out.push_bytes(x.raw_data()) }
+            }
+            arrow.Array.FixedSizeBinary(arrow.FixedSizeBinaryArray.from_parts(
+                first.byte_width().to_i32(), buffer_of(move out), move nulls, 0, rows,
+            )?)
+        }
         .Binary(first) => {
             let total: u64 = 0
-            for b in batches { if b.column(c) is .Binary(x) { total += data_span(x).1 - data_span(x).0 } }
+            for a in parts { if a is .Binary(x) { total += data_span(x).1 - data_span(x).0 } }
             if !first.is_large() && total > std.i32.MAX.to_u64() { fail arrow.Error.IntegerOverflow }
             let data: Vec<u8> = Vec.with_capacity(total)
             let width: u64 = if first.is_large() { 8 } else { 4 }
             let ends: Vec<u8> = Vec.filled((rows + 1) * width, 0)
             let at: u64 = 1
-            for b in batches {
-                if b.column(c) is .Binary(x) {
+            for a in parts {
+                if a is .Binary(x) {
                     let (from, to) = data_span(x)
                     shift_ends(bytes_column(x), x.len(), from, data.len(), mut ends.slice_mut(at * width, (at + x.len()) * width))
                     data.push_bytes(x.data_bytes()[from..to])
@@ -252,7 +328,36 @@ priv fn concat_column(batches: [arrow.RecordBatch], c: u64, rows: u64) -> arrow.
                 binary_kind(first), buffer_of(move ends), buffer_of(move data), move nulls, 0, rows,
             )?)
         }
-        _ => fail Error.UnsupportedType { column: batches[0].schema().fields[c].name.clone() },
+        .Struct(first) => {
+            let cols: Vec<arrow.Array> = []
+            for i in 0..first.num_fields() {
+                let inner: Vec<arrow.Array> = []
+                for a in parts { if a is .Struct(x) { inner.push(x.column(i).slice(0, x.len())?) } }
+                cols.push(concat_arrays(inner, rows, name)?)
+            }
+            arrow.Array.Struct(arrow.StructArray.from_parts(owned_fields(first.fields()), move cols, move nulls, rows)?)
+        }
+        .List(first) => {
+            let ends: Vec<u64> = Vec.with_capacity(rows)
+            let inner: Vec<arrow.Array> = []
+            let total: u64 = 0
+            for a in parts {
+                if a is .List(x) {
+                    if x.len() == 0 { continue }
+                    let from = x.value_range(0).0
+                    for i in 0..x.len() { ends.push(total + x.value_range(i).1 - from) }
+                    let to = x.value_range(x.len() - 1).1
+                    inner.push(x.values().slice(from, to - from)?)
+                    total += to - from
+                }
+            }
+            if !first.is_large() && total > std.i32.MAX.to_u64() { fail arrow.Error.IntegerOverflow }
+            let values = if inner.len() == 0 { arrow.Array.new_empty(first.item_field().data_type)? } else { concat_arrays(inner, total, name)? }
+            arrow.Array.List(arrow.ListArray.from_parts(
+                first.item_field().to_owned(), first.is_large(), buffer_of(offsets_from(ends, first.is_large())), move values, move nulls, 0, rows,
+            )?)
+        }
+        _ => fail Error.UnsupportedType { column: name.clone() },
     }
 }
 

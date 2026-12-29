@@ -58,7 +58,7 @@ pub fn query(file: [u8], q: Query) -> arrow.RecordBatch needs { std.tasks.Tasks 
     for g in 0..meta.row_groups.len() {
         if plain_limit { if q.limit is .Some(k) { if rows >= k { break } } }
         let group = meta.row_groups.get_view(g) ?? { fail parquet.Error.InvalidPage }
-        if check is .Some(t) { if !may_match(t, schema, meta.leaves, group) { continue } }
+        if check is .Some(t) { if !may_match(t, schema, meta, group) { continue } }
         rows += group.num_rows.to_u64()
         groups.push(g)
     }
@@ -132,7 +132,7 @@ priv fn read_matching(
 
 priv fn test_columns(t: Test, mut out: Vec<u64>) {
     match t {
-        .Numbers { at, .. } | .Bytes { at, .. } | .Null { at, .. } => { if !out.contains(at) { out.push(at) } }
+        .Numbers { at, .. } | .Decimals { at, .. } | .Bytes { at, .. } | .Null { at, .. } => { if !out.contains(at) { out.push(at) } }
         .All(ts) | .Any(ts) => { for u in ts { test_columns(u, mut out) } }
     }
 }
@@ -181,7 +181,8 @@ priv fn pick_columns(b: arrow.RecordBatch, names: [str]) -> arrow.RecordBatch fa
 /// need sorting. That's usually very few.
 priv fn first_rows(b: arrow.RecordBatch, keys: [SortKey], k: u64) -> Vec<u64> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     let n = b.num_rows()
-    let a = b.column(column_index(b, keys[0].column)?)
+    let first = b.column(column_index(b, keys[0].column)?)
+    let a = byte_form(first)? ?? first.slice(0, n)?
     let step = n / CHUNK
     if k > 0 && k < CHUNK / 8 && step >= 4 {
         let sample: Vec<u64> = []

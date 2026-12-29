@@ -54,21 +54,21 @@ priv fn check_delta_blocks(
 /// Works for both `INT32` (values fit in signed 32-bit, wrapped in `i64`) and `INT64`.
 /// Accepts `INT32` miniblock widths `0..=33` and `INT64` widths `0..=64`.
 /// Reconstructs `INT32` values modulo 2^32 even when writers compute unwrapped deltas.
-/// Clears `out` before decoding and on failure.
+/// Clears `out` before decoding and on failure. Returns the position after the last miniblock.
 @overflow(wrap)
 priv fn decode_delta_binary_packed_i64(
     src: [u8],
     expected_count: u64,
     is_i32: bool,
     mut out: Vec<i64>,
-) fails { Error } {
+) -> u64 fails { Error } {
     out.clear()
     errdefer out.clear()
     if expected_count > MAX_PAGE_VALUES {
         fail .SizeLimit
     }
     if expected_count == 0 {
-        return
+        return 0
     }
     let (block_size, p1) = read_uleb128(src, 0)?
     let (miniblocks_per_block, p2) = read_uleb128(src, p1)?
@@ -227,4 +227,5 @@ priv fn decode_delta_binary_packed_i64(
             m += 1
         }
     }
+    pos
 }

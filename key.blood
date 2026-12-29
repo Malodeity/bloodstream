@@ -80,7 +80,7 @@ priv fn primitive_ordinals(a: arrow.PrimitiveArray) -> Option<Vec<u64>> needs { 
     let n = a.len()
     let src = a.raw_values()
     let width = a.byte_width()
-    if width > 8 { return .None }
+    if width > 8 && !is_narrow_decimal(a.data_type()) { return .None }
     let out: Vec<u64> = Vec.filled(n, 0)
     let dt = a.data_type()
     std.tasks.par_for_chunks_mut(mut out.slice_mut(0, n), CHUNK) { k, mut dst =>
@@ -92,7 +92,10 @@ priv fn primitive_ordinals(a: arrow.PrimitiveArray) -> Option<Vec<u64>> needs { 
 @overflow(wrap)
 priv fn fill_ordinals(dt: arrow.DataType, width: u64, src: [u8], mut dst: [u64]) {
     let n = dst.len()
-    if dt is .Float64 {
+    if width == 16 {
+        // A narrow decimal's upper half is only its sign.
+        for i in 0..n { dst[i] = std.bytes.load_u64_le(src, i * 16) ^ SIGN }
+    } else if dt is .Float64 {
         for i in 0..n { dst[i] = float_ordinal(std.bytes.load_u64_le(src, i * 8)) }
     } else if dt is .Float32 {
         for i in 0..n {
@@ -771,7 +774,7 @@ priv fn exact_numbers(a: arrow.Array, from: u64, to: u64) -> Option<Vec<u64>> {
         .Boolean(x) => { for i in 0..n { tags[i] = if x.value(from + i) { 1 } else { 0 } } }
         .Primitive(x) => {
             let w = x.byte_width()
-            if w > 8 { return .None }
+            if w > 8 && !is_narrow_decimal(x.data_type()) { return .None }
             fill_ordinals(x.data_type(), w, x.raw_values()[from * w..to * w], mut tags.slice_mut(0, n))
         }
         _ => return .None,
@@ -948,7 +951,10 @@ priv struct JoinCodes {
     priv unique: bool,
 }
 
-priv fn join_column(l: arrow.Array, r: arrow.Array, name: str) -> JoinCodes needs { std.tasks.Tasks } fails { Error } {
+priv fn join_column(l: arrow.Array, r: arrow.Array, name: str) -> JoinCodes needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    if byte_form(l)? is .Some(lw) {
+        if byte_form(r)? is .Some(rw) { return join_column(lw, rw, name)? }
+    }
     if r is .Binary(rx) {
         if l is .Binary(lx) {
             // Both sides must leave out the same bytes.
@@ -961,8 +967,8 @@ priv fn join_column(l: arrow.Array, r: arrow.Array, name: str) -> JoinCodes need
             return join_tags(all_string_tags(lx, lc), valid_flags(l), .Some(lc), all_string_tags(rx, rc), valid_flags(r), .Some(rc))
         }
     }
-    let .Some(lt) = ordinals(l) else { fail .UnsupportedType { column: name.clone() } }
-    let .Some(rt) = ordinals(r) else { fail .UnsupportedType { column: name.clone() } }
+    let .Some(lt) = ordinals(l) else { fail Error.UnsupportedType { column: name.clone() } }
+    let .Some(rt) = ordinals(r) else { fail Error.UnsupportedType { column: name.clone() } }
     join_tags(plain(move lt), valid_flags(l), .None, plain(move rt), valid_flags(r), .None)
 }
 

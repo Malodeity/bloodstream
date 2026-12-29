@@ -83,7 +83,14 @@ pub enum Logical {
     Time(TimeUnit),
     Timestamp { unit: TimeUnit, utc: bool },
     Integer { bits: u8, signed: bool },
-    /// Annotated with something this reader can't represent, such as `DECIMAL`.
+    /// An integer to divide by ten to the power of `scale`.
+    Decimal { precision: i32, scale: i32 },
+    Uuid,
+    /// A column of nothing but nulls.
+    Null,
+    List,
+    Map,
+    /// Annotated with something this reader can't represent, such as `FLOAT16`.
     Unsupported,
 }
 
@@ -272,6 +279,34 @@ pub struct LeafColumn {
     pub type_length: i32,
     pub logical: Logical,
     pub has_type_defined_order: bool,
+    /// The definition level of a value that is there. A lower one means it or something around it is null.
+    pub max_def: u8,
+    /// How many lists the leaf is inside.
+    pub max_rep: u8,
+    /// The lowest definition level that stands for an element of the innermost of those lists.
+    pub slot_def: u8,
+}
+
+/// A column as users see it, which may hold others.
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str,
+    pub nullable: bool,
+    pub shape: Shape,
+    /// The definition level from which this isn't null.
+    pub def: u8,
+    /// How many lists this is inside.
+    pub rep: u8,
+    pub slot_def: u8,
+}
+
+@derive(Eq, Show)
+pub enum Shape {
+    /// A number into `FileMetaData.leaves`.
+    Leaf(u64),
+    Struct(Vec<Column>),
+    /// A list, whose one member is the column of its elements.
+    List(Vec<Column>),
 }
 
 /// Parquet `ColumnMetaData`.
@@ -315,6 +350,7 @@ pub struct FileMetaData {
     pub version: i32,
     pub schema: Vec<SchemaElement>,
     pub leaves: Vec<LeafColumn>,
+    pub columns: Vec<Column>,
     pub num_rows: i64,
     pub row_groups: Vec<RowGroup>,
     pub key_value_metadata: Vec<KeyValue>,
@@ -514,6 +550,25 @@ priv fn decode_int_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (u8, b
     }
 }
 
+/// Decode `DecimalType` into its precision and scale.
+priv fn decode_decimal_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (i32, i32) fails { Error } {
+    if depth > MAX_THRIFT_DEPTH { fail .DepthLimit }
+    let scale: i32 = 0
+    let precision: i32 = 0
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { return (precision, scale) }
+        if fh.field_id == 1 && fh.wire_type == CT_I32 {
+            scale = thrift_read_i32(data, mut cur)?
+        } else if fh.field_id == 2 && fh.wire_type == CT_I32 {
+            precision = thrift_read_i32(data, mut cur)?
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        }
+    }
+}
+
 /// Decode `SchemaElement.logicalType`.
 priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> Logical fails { Error } {
     if depth > MAX_THRIFT_DEPTH { fail .DepthLimit }
@@ -524,6 +579,10 @@ priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> Lo
         if fh.wire_type == CT_STOP { return logical }
         if fh.wire_type != CT_STRUCT { fail .InvalidThrift }
         match fh.field_id {
+            5 => {
+                let (precision, scale) = decode_decimal_type(data, mut cur, depth + 1)?
+                logical = .Decimal { precision, scale }
+            }
             7 => {
                 let (unit, _) = decode_time_type(data, mut cur, depth + 1)?
                 logical = .Time(unit)
@@ -539,8 +598,12 @@ priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> Lo
             _ => {
                 logical = match fh.field_id {
                     1 | 4 | 12 => .Text,
+                    2 => .Map,
+                    3 => .List,
                     6 => .Date,
+                    11 => .Null,
                     13 => .Plain,
+                    14 => .Uuid,
                     _ => .Unsupported,
                 }
                 thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
@@ -553,6 +616,8 @@ priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> Lo
 priv fn logical_from_converted(ct: i32) -> Logical {
     match ct {
         0 | 4 | 19 => .Text,
+        1 | 2 => .Map,
+        3 => .List,
         6 => .Date,
         7 => .Time(.Millis),
         8 => .Time(.Micros),
@@ -627,7 +692,11 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
                 field_id: field_id,
                 logical: match logical {
                     .Some(l) => l,
-                    .None => if converted_type is .Some(ct) { logical_from_converted(ct) } else { .Plain },
+                    .None => match converted_type {
+                        .Some(5) => .Decimal { precision: precision ?? 0, scale: scale ?? 0 },
+                        .Some(ct) => logical_from_converted(ct),
+                        .None => .Plain,
+                    },
                 },
             }
         }
@@ -850,48 +919,91 @@ priv fn decode_row_group(data: [u8], mut cur: ThriftCursor, depth: u64) -> RowGr
     }
 }
 
-/// Build the flat leaf column list from the Parquet schema tree, rejecting nested/repeated schemas.
-priv fn build_leaves(schema: Vec<SchemaElement>, col_orders: Vec<bool>) -> Vec<LeafColumn> fails { Error } {
-    if schema.is_empty() {
-        fail .UnsupportedSchema { msg: "empty schema" }
+/// Turn the flat list of schema elements into columns, collecting their leaves.
+priv struct SchemaWalk {
+    priv at: u64 = 1,
+    priv leaves: Vec<LeafColumn> = [],
+}
+
+priv fn build_columns(schema: Vec<SchemaElement>, mut walk: SchemaWalk) -> Vec<Column> fails { Error } {
+    if schema.len() == 0 { fail .UnsupportedSchema { msg: "empty schema" } }
+    let .Some(n) = schema[0].num_children else {
+        fail .UnsupportedSchema { msg: "root schema element missing num_children" }
     }
-    let root_children: i32 = match schema[0].num_children {
-        .Some(c) => c,
-        .None => fail .UnsupportedSchema { msg: "root schema element missing num_children" },
+    let out = build_members(schema, n, 0, 0, 0, 0, mut walk)?
+    if walk.at != schema.len() { fail .InvalidThrift }
+    out
+}
+
+/// `n` columns side by side, inside something with the given levels.
+priv fn build_members(
+    schema: Vec<SchemaElement>, n: i32, def: u8, rep: u8, slot_def: u8, depth: u64, mut walk: SchemaWalk,
+) -> Vec<Column> fails { Error } {
+    if n < 0 { fail .InvalidThrift }
+    let out: Vec<Column> = []
+    for _ in 0..n { out.push(build_column(schema, def, rep, slot_def, depth, mut walk)?) }
+    out
+}
+
+/// The column that starts at the next schema element.
+priv fn build_column(
+    schema: Vec<SchemaElement>, def: u8, rep: u8, slot_def: u8, depth: u64, mut walk: SchemaWalk,
+) -> Column fails { Error } {
+    // Each level adds at most two to a definition level, so those stay well under 256.
+    if depth > 60 { fail .DepthLimit }
+    if walk.at >= schema.len() { fail .InvalidThrift }
+    let name = schema[walk.at].name.clone()
+    match schema[walk.at].repetition ?? .Optional {
+        .Required => build_value(schema, false, def, rep, slot_def, depth, mut walk)?,
+        .Optional => build_value(schema, true, def + 1, rep, slot_def, depth, mut walk)?,
+        // Repeated without a list around it: a list that's never null.
+        .Repeated => {
+            let item = build_value(schema, false, def + 1, rep + 1, def + 1, depth + 1, mut walk)?
+            Column { name, nullable: false, shape: .List([move item]), def, rep, slot_def }
+        }
     }
-    if root_children < 0 || root_children.to_u64() + 1 != schema.len() {
-        fail .UnsupportedSchema { msg: "nested schemas are not supported" }
-    }
-    let orders_match: bool = col_orders.len() == root_children.to_u64()
-    let leaves: Vec<LeafColumn> = Vec.with_capacity(root_children.to_u64())
-    for i in 1..schema.len() {
-        let pt: PhysicalType = match schema[i].phys_type {
-            .Some(t) => t,
-            .None => fail .UnsupportedSchema { msg: "nested group column is not supported" },
-        }
-        let rep: RepetitionType = match schema[i].repetition {
-            .Some(r) => r,
-            .None => .Optional,
-        }
-        if rep == .Repeated {
-            fail .UnsupportedSchema { msg: "REPEATED columns are not supported" }
-        }
-        let tlen: i32 = match schema[i].type_length {
-            .Some(n) => n,
-            .None => 0,
-        }
-        let has_tdo: bool = if orders_match { col_orders[i - 1] } else { false }
-        leaves.push(LeafColumn {
-            col_index: i - 1,
-            name: schema[i].name.clone(),
-            phys_type: pt,
-            repetition: rep,
-            type_length: tlen,
-            logical: schema[i].logical,
-            has_type_defined_order: has_tdo,
+}
+
+/// [[build_column]] once its own repetition is counted in `def` and `rep`.
+priv fn build_value(
+    schema: Vec<SchemaElement>, nullable: bool, def: u8, rep: u8, slot_def: u8, depth: u64, mut walk: SchemaWalk,
+) -> Column fails { Error } {
+    let e = schema.get_view(walk.at) ?? { fail .InvalidThrift }
+    let name = e.name.clone()
+    walk.at += 1
+    if e.phys_type is .Some(phys_type) {
+        walk.leaves.push(LeafColumn {
+            col_index: walk.leaves.len(),
+            name: name.clone(),
+            phys_type,
+            repetition: if nullable { .Optional } else { .Required },
+            type_length: e.type_length ?? 0,
+            logical: e.logical,
+            has_type_defined_order: false,
+            max_def: def,
+            max_rep: rep,
+            slot_def,
         })
+        return Column { name, nullable, shape: .Leaf(walk.leaves.len() - 1), def, rep, slot_def }
     }
-    leaves
+    let n = e.num_children ?? 0
+    if n < 1 { fail .UnsupportedSchema { msg: "group without columns" } }
+    if (e.logical is .List | .Map) && n == 1 && walk.at < schema.len() && schema[walk.at].repetition is .Some(.Repeated) {
+        let inner = schema.get_view(walk.at) ?? { fail .InvalidThrift }
+        let wraps_one = e.logical is .List && inner.num_children is .Some(1) && inner.name != "array"
+            && !inner.name.ends_with("_tuple") && walk.at + 1 < schema.len()
+            && !(schema[walk.at + 1].repetition is .Some(.Repeated))
+        let item = if wraps_one {
+            walk.at += 1
+            build_column(schema, def + 1, rep + 1, def + 1, depth + 1, mut walk)?
+        } else {
+            // Older files leave out the middle group, and maps repeat a struct.
+            build_value(schema, false, def + 1, rep + 1, def + 1, depth + 1, mut walk)?
+        }
+        return Column { name, nullable, shape: .List([move item]), def, rep, slot_def }
+    }
+    let members = build_members(schema, n, def, rep, slot_def, depth + 1, mut walk)?
+    Column { name, nullable, shape: .Struct(move members), def, rep, slot_def }
 }
 
 /// Decode a `FileMetaData` Thrift struct from `footer_bytes`.
@@ -997,7 +1109,12 @@ priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } 
     if !has_version || !has_num_rows || num_rows < 0 {
         fail .InvalidThrift
     }
-    let leaves = build_leaves(schema, col_orders)?
+    let walk = SchemaWalk {}
+    let columns = build_columns(schema, mut walk)?
+    let leaves = std.mem.take(mut walk.leaves)
+    if col_orders.len() == leaves.len() {
+        for i in 0..leaves.len() { leaves[i].has_type_defined_order = col_orders[i] }
+    }
     for i in 0..row_groups.len() {
         if row_groups[i].columns.len() != leaves.len() {
             fail .InvalidThrift
@@ -1007,6 +1124,7 @@ priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } 
         version: version,
         schema: move schema,
         leaves: move leaves,
+        columns: move columns,
         num_rows: num_rows,
         row_groups: move row_groups,
         key_value_metadata: move kv,

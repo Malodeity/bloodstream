@@ -12,6 +12,9 @@ priv struct QueryScratch {
     priv dict_str_off: Vec<u64> = [],
     priv codes: Vec<u32> = [],
     priv def_bits: Vec<u64> = [],
+    /// Levels of a nested column, for the whole chunk.
+    priv defs: Vec<u8> = [],
+    priv reps: Vec<u8> = [],
     priv delta_vals: Vec<i64> = [],
     priv zstd: std.compress.zstd.DecompressScratch,
 }
@@ -26,9 +29,36 @@ pub fn read_metadata(file: [u8]) -> FileMetaData fails { Error } {
     parse_file_metadata(file[start..start + footer_len])?
 }
 
-/// The Arrow type a Parquet column decodes to.
+/// The Arrow field a Parquet column decodes to. Maps become lists of key and value structs.
+pub fn arrow_field(meta: FileMetaData, c: Column) -> arrow.Field fails { Error } {
+    arrow.Field.new(c.name, arrow_shape(meta, c)?, c.nullable)
+}
+
+priv fn arrow_shape(meta: FileMetaData, c: Column) -> arrow.DataType fails { Error } {
+    match c.shape {
+        .Leaf(i) => arrow_type(meta.leaves.get_view(i) ?? { fail .InvalidThrift })?,
+        .Struct(members) => .Struct { fields: member_fields(meta, members)? },
+        .List(item) => .List { item: std.Box.new(arrow_field(meta, item.get_view(0) ?? { fail .InvalidThrift })?) },
+    }
+}
+
+priv fn member_fields(meta: FileMetaData, cs: [Column]) -> Vec<arrow.Field> fails { Error } {
+    let out: Vec<arrow.Field> = []
+    for c in cs { out.push(arrow_field(meta, c)?) }
+    out
+}
+
+/// The Arrow type a leaf column decodes to.
 pub fn arrow_type(leaf: LeafColumn) -> arrow.DataType fails { Error } {
     let unsupported = Error.UnsupportedType { code: physical_type_code(leaf.phys_type) }
+    if leaf.logical is .Null { return .Null }
+    if leaf.logical is .Decimal { precision, scale } {
+        if precision < 1 || precision > 38 || scale < 0 || scale > precision { fail unsupported }
+        if leaf.phys_type is .Int32 | .Int64 | .ByteArray || (leaf.phys_type is .FixedLenByteArray && leaf.type_length >= 1 && leaf.type_length <= 16) {
+            return .Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() }
+        }
+        fail unsupported
+    }
     match leaf.phys_type {
         .Boolean if leaf.logical is .Plain => .Boolean,
         .Float if leaf.logical is .Plain => .Float32,
@@ -58,6 +88,9 @@ pub fn arrow_type(leaf: LeafColumn) -> arrow.DataType fails { Error } {
             .Integer { bits: 64, signed } => if signed { .Int64 } else { .UInt64 },
             _ => fail unsupported,
         },
+        // The old form of timestamps: nanoseconds of the day, then a day number.
+        .Int96 if leaf.logical is .Plain => .Timestamp { unit: .Nanosecond, timezone: .None },
+        .FixedLenByteArray if leaf.type_length > 0 && (leaf.logical is .Plain | .Uuid) => .FixedSizeBinary { byte_width: leaf.type_length },
         _ => fail unsupported,
     }
 }
@@ -135,13 +168,34 @@ priv fn decode_fixed_page(
             }
         }
     } else if pp.encoding == .DeltaBinaryPacked {
-        decode_delta_binary_packed_i64(pay, pp.non_null, width == 4, mut delta_vals)?
+        let _ = decode_delta_binary_packed_i64(pay, pp.non_null, width == 4, mut delta_vals)?
         for_each_valid(pp, def_bits) { row, v =>
             if width == 8 {
                 std.bytes.store_u64_le_slice(mut dst, row * 8, delta_vals[v].to_u64())
             } else {
                 std.bytes.store_u32_le_slice(mut dst, row * 4, delta_vals[v].to_i32().to_u32())
             }
+        }
+    } else {
+        fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+    }
+}
+
+/// [[decode_fixed_page]] for values of any other width.
+priv fn decode_wide_page(
+    pp: PreparedPage, pay: [u8], width: u64, dict_len: Option<u64>, def_bits: [u64], dict: [u8],
+    mut codes: Vec<u32>, mut dst: [u8],
+) fails { Error } {
+    if pp.encoding == .Plain {
+        if pp.non_null > pay.len() / width { fail .Truncated }
+        for_each_valid(pp, def_bits) { row, v => copy_exact(pay, v * width, width, mut dst, row * width) }
+    } else if pp.encoding == .PlainDictionary || pp.encoding == .RleDictionary {
+        let .Some(n) = dict_len else { fail .InvalidDictionary }
+        decode_dict_codes(pay, pp.non_null, mut codes)?
+        for_each_valid(pp, def_bits) { row, v =>
+            let code = codes[v].to_u64()
+            if code >= n { fail Error.InvalidDictionary }
+            copy_exact(dict, code * width, width, mut dst, row * width)
         }
     } else {
         fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
@@ -155,6 +209,66 @@ priv fn decode_dict_codes(payload: [u8], count: u64, mut codes: Vec<u32>) fails 
     let _ = decode_rle_u32(payload[1..payload.len()], payload[0].to_u64(), count, mut codes)?
 }
 
+/// Copy `width` bytes and touch no others, as the next slot may be a null's.
+@inline(always)
+priv fn copy_exact(src: [u8], from: u64, width: u64, mut dst: [u8], at: u64) {
+    if width == 16 { copy_value(src, from, 16, mut dst, at) }
+    else { for k in 0..width { dst[at + k] = src[from + k] } }
+}
+
+/// Rewrite a page of an encoding from Parquet 2 as a plain one. `width` is 0 for byte arrays.
+priv fn plain_payload(encoding: Encoding, pay: [u8], n: u64, width: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    if encoding is .ByteStreamSplit && width > 0 {
+        if pay.len() / width != n || pay.len() % width != 0 { fail .Truncated }
+        out.resize_u8(pay.len(), 0)
+        let dst: [u8] = out.slice_mut(0, pay.len())
+        for k in 0..width {
+            let stream: [u8] = pay[k * n..(k + 1) * n]
+            for i in 0..n { dst[i * width + k] = stream[i] }
+        }
+    } else if encoding is .DeltaLengthByteArray && width == 0 {
+        let lens: Vec<i64> = []
+        let pos = decode_delta_run(pay, n, mut lens)?
+        for i in 0..n {
+            let len = lens[i].to_u64()
+            if len > pay.len() - pos { fail .Truncated }
+            out.push_u32_le(len.to_u32())
+            out.push_bytes(pay[pos..pos + len])
+            pos += len
+        }
+    } else if encoding is .DeltaByteArray {
+        // Each value is the start of the one before and some bytes of its own.
+        let shared: Vec<i64> = []
+        let lens: Vec<i64> = []
+        let mid = decode_delta_run(pay, n, mut shared)?
+        let pos = mid + decode_delta_run(pay[mid..pay.len()], n, mut lens)?
+        let last: Vec<u8> = []
+        for i in 0..n {
+            let keep = shared[i].to_u64()
+            let len = lens[i].to_u64()
+            if keep > last.len() || len > pay.len() - pos { fail .Truncated }
+            last.truncate(keep)
+            last.push_bytes(pay[pos..pos + len])
+            pos += len
+            if width == 0 { out.push_u32_le(last.len().to_u32()) } else if last.len() != width { fail .InvalidDelta }
+            // A long value repeated by a few bytes each time can add up to far more than the page.
+            if out.len() + last.len() > 2_147_483_647 { fail .SizeLimit }
+            out.push_bytes(last)
+        }
+    } else {
+        fail .UnsupportedEncoding { code: encoding_code(encoding) }
+    }
+    out
+}
+
+/// Decode `n` lengths and return where they end.
+priv fn decode_delta_run(pay: [u8], n: u64, mut out: Vec<i64>) -> u64 fails { Error } {
+    // A page without values may still have the header.
+    if n == 0 { return 0 }
+    decode_delta_binary_packed_i64(pay, n, true, mut out)?
+}
+
 /// Copy `src[from..from + len]` to `dst[at..]`. Short values go as whole words where there is room.
 @inline(always)
 priv fn copy_value(src: [u8], from: u64, len: u64, mut dst: [u8], at: u64) {
@@ -166,14 +280,108 @@ priv fn copy_value(src: [u8], from: u64, len: u64, mut dst: [u8], at: u64) {
     }
 }
 
+/// One leaf, with the levels needed to build what's around it.
+priv struct LeafData {
+    priv values: arrow.Array,
+    priv defs: Vec<u8>,
+    priv reps: Vec<u8>,
+}
+
 /// Decode column `col` of row group `rg` into an Arrow array.
 pub fn read_column(
     file: [u8],
     meta: FileMetaData,
     rg: u64,
     col: u64,
-) -> arrow.Array fails { Error, arrow.Error } {
-    if rg >= meta.row_groups.len() || col >= meta.leaves.len() { fail Error.InvalidPage }
+) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    if rg >= meta.row_groups.len() { fail Error.InvalidPage }
+    let c = meta.columns.get_view(col) ?? { fail Error.InvalidPage }
+    let rows = meta.row_groups[rg].num_rows.to_u64()
+    if c.shape is .Leaf(i) { return read_leaf(file, meta, rg, i)?.values }
+    let ids: Vec<u64> = []
+    leaf_ids(c, mut ids)
+    let done = std.tasks.par_map_dynamic(ids, 1) { i =>
+        let d: Option<LeafData> = try read_leaf(file, meta, rg, i)
+        d
+    }
+    let leaves: Vec<LeafData> = []
+    // A task can't pass on several kinds of error, so a failed leaf runs again here to raise its own.
+    for d in move done { leaves.push(d ?? read_leaf(file, meta, rg, ids[leaves.len()])?) }
+    let a = assemble(meta, c, leaves, ids[0])?
+    if a.len() != rows { fail Error.InvalidPage }
+    a
+}
+
+/// The leaves in a column, which are always numbered in a row.
+priv fn leaf_ids(c: Column, mut out: Vec<u64>) {
+    match c.shape {
+        .Leaf(i) => out.push(i),
+        .Struct(members) | .List(members) => { for m in members { leaf_ids(m, mut out) } }
+    }
+}
+
+/// Build the array for `c`. `leaves[i]` is leaf number `first + i`.
+priv fn assemble(meta: FileMetaData, c: Column, leaves: Vec<LeafData>, first: u64) -> arrow.Array fails { Error, arrow.Error } {
+    let ids: Vec<u64> = []
+    leaf_ids(c, mut ids)
+    // Any leaf inside tells where this starts and whether it's null.
+    let lead = leaves.get_view(ids[0] - first) ?? { fail Error.InvalidPage }
+    match c.shape {
+        .Leaf(_) => lead.values.slice(0, lead.values.len())?,
+        .Struct(members) => {
+            let cols: Vec<arrow.Array> = []
+            for m in members { cols.push(assemble(meta, m, leaves, first)?) }
+            let n = cols[0].len()
+            let nulls = arrow.NullBuffer.none(n)
+            if c.nullable {
+                nulls = slots_of(c, lead).0
+                if nulls.len() != n { fail Error.InvalidPage }
+            }
+            arrow.Array.Struct(arrow.StructArray.from_parts(member_fields(meta, members)?, move cols, move nulls, n)?)
+        }
+        .List(item) => {
+            let (nulls, ends) = slots_of(c, lead)
+            let values = assemble(meta, item[0], leaves, first)?
+            let n = nulls.len()
+            if values.len() != std.bytes.load_u32_le(ends, n * 4).to_u64() { fail Error.InvalidPage }
+            arrow.Array.List(arrow.ListArray.from_parts(
+                arrow_field(meta, item[0])?, false, buffer_of(move ends), move values, move nulls, 0, n,
+            )?)
+        }
+    }
+}
+
+/// Which of `c`'s slots are null and, if it's a list, the offsets of its elements.
+@overflow(wrap)
+priv fn slots_of(c: Column, lead: LeafData) -> (arrow.NullBuffer, Vec<u8>) {
+    let n = lead.defs.len()
+    let ends: Vec<u8> = []
+    let is_list = c.shape is .List(_)
+    if is_list { ends.resize_u8((n + 1) * 4, 0) }
+    let size = ends.len()
+    let dst: [u8] = ends.slice_mut(0, size)
+    let valid = arrow.NullBuilder.new()
+    let ds: [u8] = lead.defs
+    let rs: [u8] = lead.reps
+    let slots: u64 = 0
+    let elements: u32 = 0
+    for i in 0..n {
+        let rep: u8 = if rs.len() > 0 { rs[i] } else { 0 }
+        if rep <= c.rep && ds[i] >= c.slot_def {
+            slots += 1
+            if ds[i] >= c.def || !c.nullable { valid.append_valid() } else { valid.append_null() }
+        }
+        if is_list {
+            if rep <= c.rep + 1 && ds[i] > c.def { elements += 1 }
+            std.bytes.store_u32_le_slice(mut dst, slots * 4, elements)
+        }
+    }
+    if is_list { ends.truncate((slots + 1) * 4) }
+    (valid.finish(), move ends)
+}
+
+/// Decode leaf column `col` of row group `rg`.
+priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64) -> LeafData fails { Error, arrow.Error } {
     let group = meta.row_groups.get_view(rg) ?? { fail Error.InvalidPage }
     let leaf = meta.leaves.get_view(col) ?? { fail Error.InvalidPage }
     if group.columns[col].file_path is .Some(_) {
@@ -182,7 +390,9 @@ pub fn read_column(
     let .Some(cm) = group.columns[col].meta_data else { fail Error.InvalidPage }
     let rows = group.num_rows.to_u64()
     if rows > MAX_RG_ROWS { fail Error.SizeLimit }
-    if cm.num_values.to_u64() != rows || cm.phys_type != leaf.phys_type { fail Error.InvalidPage }
+    let entries = cm.num_values.to_u64()
+    if (leaf.max_rep == 0 && entries != rows) || cm.phys_type != leaf.phys_type { fail Error.InvalidPage }
+    if entries > std.i32.MAX.to_u64() { fail Error.SizeLimit }
 
     let dt = arrow_type(leaf)?
     let (start, clen) = column_chunk_span(cm, file.len())?
@@ -190,8 +400,7 @@ pub fn read_column(
     let pt = leaf.phys_type
     // Floats decode as same-width integers: only the bits matter here.
     let raw_pt: PhysicalType = match pt { .Float => .Int32, .Double => .Int64, _ => pt }
-    let width: u64 = match raw_pt { .Int32 => 4, .Int64 => 8, _ => 0 }
-    let is_optional = leaf.repetition == .Optional
+    let width: u64 = match raw_pt { .Int32 => 4, .Int64 => 8, .Int96 => 12, .FixedLenByteArray => leaf.type_length.to_u64(), _ => 0 }
 
     let sc = QueryScratch { zstd: std.compress.zstd.DecompressScratch.new() }
     let scan = ChunkScan {}
@@ -199,25 +408,32 @@ pub fn read_column(
     let valid: Vec<u8> = []
     let values: Vec<u8> = []
     // A corrupt file can claim any number of rows, so reserve no more than its size makes likely.
-    values.reserve_u8(std.num.min(rows * width, clen * 64))
+    values.reserve_u8(std.num.min(entries * width, clen * 64))
     let offsets: Vec<u8> = []
     let bools = arrow.BitmapBuilder.new()
     if pt == .ByteArray { offsets.push_u32_le(0) }
 
+    // Entries read, and the rows they make. These only differ inside lists.
+    let read: u64 = 0
     let seen: u64 = 0
-    while seen < rows {
-        let (hdr, b0, b1, _) = next_data_page(mut scan, chunk, cm.codec, raw_pt, rows - seen, mut sc)?
+    while read < entries {
+        let (hdr, b0, b1, _) = next_data_page(mut scan, chunk, cm.codec, raw_pt, width, entries - read, mut sc)?
         let body = chunk[b0..b1]
-        let pp = prepare_data_page(hdr, body, cm.codec, is_optional, mut sc)?
+        let pp = prepare_data_page(hdr, body, cm.codec, leaf, mut sc)?
+        read += pp.entries
         if pp.num_values == 0 { continue }
-        if !pp.all_valid || valid.len() > 0 {
+        if leaf.repetition == .Optional && (!pp.all_valid || valid.len() > 0) {
             if valid.len() == 0 && seen > 0 {
-                append_validity(PreparedPage { num_values: seen, non_null: seen, all_valid: true, ..pp }, [], 0, mut valid)
+                append_validity(PreparedPage { entries: seen, num_values: seen, non_null: seen, all_valid: true, ..pp }, [], 0, mut valid)
             }
             append_validity(pp, sc.def_bits, seen, mut valid)
         }
         seen += pp.num_values
-        let pay = page_payload(pp, body, sc.page_buf.view_of())
+        let raw = page_payload(pp, body, sc.page_buf.view_of())
+        let recoded = pp.encoding is .ByteStreamSplit | .DeltaLengthByteArray | .DeltaByteArray
+        let plain: Vec<u8> = if recoded { plain_payload(pp.encoding, raw, pp.non_null, width)? } else { [] }
+        if recoded { pp.encoding = .Plain }
+        let pay: [u8] = if recoded { plain } else { raw }
         if width > 0 {
             let at = values.len()
             let end = at + pp.num_values * width
@@ -228,10 +444,14 @@ pub fn read_column(
                 values.resize_u8(end, 0)
                 if pp.non_null > 0 {
                     let dst: [u8] = values.slice_mut(at, end)
-                    decode_fixed_page(
-                        pp, pay, width, scan.dict_len, sc.def_bits, sc.dict_i32, sc.dict_i64,
-                        mut sc.codes, mut sc.delta_vals, mut dst,
-                    )?
+                    if width == 4 && raw_pt == .Int32 || width == 8 && raw_pt == .Int64 {
+                        decode_fixed_page(
+                            pp, pay, width, scan.dict_len, sc.def_bits, sc.dict_i32, sc.dict_i64,
+                            mut sc.codes, mut sc.delta_vals, mut dst,
+                        )?
+                    } else {
+                        decode_wide_page(pp, pay, width, scan.dict_len, sc.def_bits, sc.dict_str_data, mut sc.codes, mut dst)?
+                    }
                 }
             }
         } else if pt == .Boolean {
@@ -242,22 +462,93 @@ pub fn read_column(
         }
     }
 
-    let nulls = if valid.len() == 0 { arrow.NullBuffer.none(rows) } else {
-        valid.truncate((rows + 7) / 8)
-        arrow.NullBuffer.from_buffer(buffer_of(move valid), 0, rows)?
+    let n = seen
+    if leaf.max_rep > 0 && sc.reps.len() > 0 && sc.reps[0] != 0 { fail Error.InvalidPage }
+    let nulls = if valid.len() == 0 { arrow.NullBuffer.none(n) } else {
+        valid.truncate((n + 7) / 8)
+        arrow.NullBuffer.from_buffer(buffer_of(move valid), 0, n)?
     }
-    if pt == .Boolean {
-        return arrow.Array.Boolean(arrow.BooleanArray.from_parts(bools.finish_buffer(), move nulls, 0, rows)?)
-    }
-    if pt == .ByteArray {
+    let array = if dt is .Null {
+        arrow.Array.Null(arrow.NullArray.new(n))
+    } else if pt == .Boolean {
+        arrow.Array.Boolean(arrow.BooleanArray.from_parts(bools.finish_buffer(), move nulls, 0, n)?)
+    } else if dt is .Decimal128 { .. } {
+        let wide = if width > 0 { widen_decimals(values, width, pt == .FixedLenByteArray)? } else { join_decimals(offsets, values)? }
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move dt, buffer_of(move wide), move nulls, 0, n)?)
+    } else if pt == .ByteArray {
         let kind: arrow.BinaryKind = if dt is .Utf8 { .Utf8 } else { .Binary }
-        return arrow.Array.Binary(arrow.BinaryArray.from_parts(
-            kind, buffer_of(move offsets), buffer_of(move values), move nulls, 0, rows,
-        )?)
+        arrow.Array.Binary(arrow.BinaryArray.from_parts(kind, buffer_of(move offsets), buffer_of(move values), move nulls, 0, n)?)
+    } else if pt == .FixedLenByteArray {
+        arrow.Array.FixedSizeBinary(arrow.FixedSizeBinaryArray.from_parts(leaf.type_length, buffer_of(move values), move nulls, 0, n)?)
+    } else {
+        let narrow = dt.primitive_byte_width() ?? width
+        if pt == .Int96 { values = join_int96(values) } else if narrow < width { values = narrow_ints(values, width, narrow) }
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move dt, buffer_of(move values), move nulls, 0, n)?)
     }
-    let narrow = dt.primitive_byte_width() ?? width
-    if narrow < width { values = narrow_ints(values, width, narrow) }
-    arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move dt, buffer_of(move values), move nulls, 0, rows)?)
+    LeafData { values: move array, defs: std.mem.take(mut sc.defs), reps: std.mem.take(mut sc.reps) }
+}
+
+/// Turn nanoseconds of the day and Julian day numbers into nanoseconds since 1970.
+@overflow(wrap)
+priv fn join_int96(src: [u8]) -> Vec<u8> {
+    let n = src.len() / 12
+    let out: Vec<u8> = Vec.filled(n * 8, 0)
+    let dst: [u8] = out.slice_mut(0, n * 8)
+    for i in 0..n {
+        let nanos = std.bytes.load_u64_le(src, i * 12)
+        let day = std.bytes.load_u32_le(src, i * 12 + 8).to_u64()
+        // Nulls are all zeros.
+        if day != 0 { std.bytes.store_u64_le_slice(mut dst, i * 8, (day - 2_440_588) * 86_400_000_000_000 + nanos) }
+    }
+    out
+}
+
+/// Sign-extend integers of `width` bytes, at most 16, to 16 little-endian ones.
+@overflow(wrap)
+priv fn widen_decimals(src: [u8], width: u64, big_endian: bool) -> Vec<u8> fails { Error } {
+    if width > 16 { fail .UnsupportedType { code: physical_type_code(.FixedLenByteArray) } }
+    let n = src.len() / width
+    let out: Vec<u8> = Vec.filled(n * 16, 0)
+    let dst: [u8] = out.slice_mut(0, n * 16)
+    for i in 0..n {
+        let (lo, hi) = if big_endian { load_decimal(src[i * width..(i + 1) * width]) } else {
+            let v = if width == 4 { std.bytes.load_i32_le(src, i * 4).to_i64() } else { std.bytes.load_i64_le(src, i * 8) }
+            (v.to_u64(), (v >> 63).to_u64())
+        }
+        std.bytes.store_u64_le_slice(mut dst, i * 16, lo)
+        std.bytes.store_u64_le_slice(mut dst, i * 16 + 8, hi)
+    }
+    out
+}
+
+/// [[widen_decimals]] for values that each have their own width.
+priv fn join_decimals(ends: [u8], src: [u8]) -> Vec<u8> fails { Error } {
+    let n = ends.len() / 4 - 1
+    let out: Vec<u8> = Vec.filled(n * 16, 0)
+    let dst: [u8] = out.slice_mut(0, n * 16)
+    for i in 0..n {
+        let from = std.bytes.load_u32_le(ends, i * 4).to_u64()
+        let to = std.bytes.load_u32_le(ends, i * 4 + 4).to_u64()
+        if to - from > 16 { fail .UnsupportedType { code: physical_type_code(.ByteArray) } }
+        let (lo, hi) = load_decimal(src[from..to])
+        std.bytes.store_u64_le_slice(mut dst, i * 16, lo)
+        std.bytes.store_u64_le_slice(mut dst, i * 16 + 8, hi)
+    }
+    out
+}
+
+/// A big-endian integer of at most 16 bytes, as its low and high half.
+@inline(always)
+@overflow(wrap)
+pub fn load_decimal(b: [u8]) -> (u64, u64) {
+    let fill: u64 = if b.len() > 0 && b[0] >= 128 { std.u64.MAX } else { 0 }
+    let lo = fill
+    let hi = fill
+    for x in b {
+        hi = (hi << 8) | (lo >> 56)
+        lo = (lo << 8) | x.to_u64()
+    }
+    (lo, hi)
 }
 
 priv fn buffer_of(move v: Vec<u8>) -> arrow.Buffer {

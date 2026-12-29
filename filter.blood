@@ -7,7 +7,7 @@ pub enum Op { Eq, Ne, Lt, Le, Gt, Ge }
 /// A constant to compare a column with.
 ///
 /// Dates and timestamps take `Text`, as `2026-01-31` or RFC 3339 (`2026-01-31T09:30:00Z`), or an
-/// `Int` in the column's own unit.
+/// `Int` in the column's own unit. Decimals take any number, or `Text` such as `12.50`.
 @derive(Eq, Show)
 pub enum Value {
     Int(i64),
@@ -42,6 +42,8 @@ pub fn filter_batch(b: arrow.RecordBatch, f: Filter) -> arrow.RecordBatch needs 
 priv enum Test {
     Numbers { at: u64, span: Span },
     Bytes { at: u64, op: Op, value: str },
+    /// For decimals too wide for an ordinal.
+    Decimals { at: u64, op: Op, value: DecimalSpot },
     Null { at: u64, want: bool },
     All(Vec<Test>),
     Any(Vec<Test>),
@@ -92,6 +94,14 @@ priv fn prepare(f: Filter, schema: arrow.Schema) -> Test fails { Error } {
             let dt = schema.fields[at].data_type.clone()
             if dt is .Utf8 | .LargeUtf8 | .Binary | .LargeBinary {
                 if value is .Text(s) { return .Bytes { at, op, value: s.clone() } }
+            } else if dt is .Decimal128 { scale, .. } {
+                if decimal_spot(value, scale) is .Some(d) {
+                    if !is_narrow_decimal(dt) { return .Decimals { at, op, value: d } }
+                    let ord = d.lo ^ SIGN
+                    let fits = d.hi == sign_of(d.lo)
+                    let spot: Spot = if !fits { if d.hi & SIGN == 0 { .Above } else { .Below } } else if d.exact { .At(ord) } else { .After(ord) }
+                    return .Numbers { at, span: span_for(op, spot) }
+                }
             } else if spot_of(dt, value) is .Some(spot) {
                 return .Numbers { at, span: span_for(op, spot) }
             }
@@ -228,6 +238,18 @@ priv fn test_rows(b: arrow.RecordBatch, t: Test, from: u64, to: u64) -> Vec<bool
             }
             out
         }
+        .Decimals { at, op, value } => {
+            let a = b.column(at)
+            let out: Vec<bool> = if a.null_count() > 0 { valid_rows(a, [], from, n) } else { Vec.filled(n, true) }
+            if a is .Primitive(x) {
+                let src = x.raw_values()
+                for i in 0..n {
+                    let p = (from + i) * 16
+                    out[i] = out[i] && holds(op, compare_decimal(std.bytes.load_u64_le(src, p), std.bytes.load_u64_le(src, p + 8), value))
+                }
+            }
+            out
+        }
         .Null { at, want } => {
             let a = b.column(at)
             if a.null_count() == 0 { return Vec.filled(n, !want) }
@@ -266,52 +288,86 @@ priv fn holds(op: Op, o: std.Ordering) -> bool {
 }
 
 /// Whether a row group could hold a row that passes, going by the smallest and largest values its
-/// footer gives. True when there's no telling. `leaves[i]` is the file column behind column `i`.
+/// footer gives. True when there's no telling.
 @overflow(wrap)
-priv fn may_match(t: Test, schema: arrow.Schema, leaves: [parquet.LeafColumn], group: parquet.RowGroup) -> bool {
+priv fn may_match(t: Test, schema: arrow.Schema, meta: parquet.FileMetaData, group: parquet.RowGroup) -> bool {
     match t {
-        .All(ts) => for u in ts { if !may_match(u, schema, leaves, group) { break false } } else { true },
-        .Any(ts) => for u in ts { if may_match(u, schema, leaves, group) { break true } } else { false },
+        .All(ts) => for u in ts { if !may_match(u, schema, meta, group) { break false } } else { true },
+        .Any(ts) => for u in ts { if may_match(u, schema, meta, group) { break true } } else { false },
         .Null { at, want } => {
-            let .Some(nulls) = null_count(group, at) else { return true }
+            let .Some(nulls) = null_count(group, meta, at) else { return true }
             if want { nulls > 0 } else { nulls < group.num_rows }
         }
         .Numbers { at, span } => {
             if span == NOTHING { return false }
-            let .Some((least, most)) = byte_range(group, leaves[at], at) else { return true }
+            let .Some((least, most)) = byte_range(group, meta, at) else { return true }
             let dt = schema.fields[at].data_type.clone()
+            if dt is .Decimal128 { .. } {
+                let .Some((l, _)) = stat_decimal(meta, at, least) else { return true }
+                let .Some((h, _)) = stat_decimal(meta, at, most) else { return true }
+                return overlaps(span, l ^ SIGN, h ^ SIGN)
+            }
             let .Some(lo) = stat_ordinal(dt, least) else { return true }
             let .Some(hi) = stat_ordinal(dt, most) else { return true }
             // NaN is above every number but writers leave it out.
             if dt is .Float32 | .Float64 { hi = std.u64.MAX }
-            if lo > hi || lo == NAN_ORDINAL { return true }
-            if span.outside { !(span.lo <= lo && hi <= span.hi) } else { span.lo <= hi && lo <= span.hi }
+            lo == NAN_ORDINAL || overlaps(span, lo, hi)
+        }
+        .Decimals { at, op, value } => {
+            let .Some((least, most)) = byte_range(group, meta, at) else { return true }
+            let .Some((l0, h0)) = stat_decimal(meta, at, least) else { return true }
+            let .Some((l1, h1)) = stat_decimal(meta, at, most) else { return true }
+            range_may_hold(op, compare_decimal(l0, h0, value), compare_decimal(l1, h1, value))
         }
         .Bytes { at, op, value } => {
-            let .Some((least, most)) = byte_range(group, leaves[at], at) else { return true }
+            let .Some((least, most)) = byte_range(group, meta, at) else { return true }
             let want: [u8] = value
-            let lo = std.bytes.cmp(least, want)
-            let hi = std.bytes.cmp(most, want)
-            match op {
-                .Eq => !(lo is .Greater) && !(hi is .Less),
-                .Ne => true,
-                .Lt | .Le => holds(op, lo),
-                .Gt | .Ge => holds(op, hi),
-            }
+            range_may_hold(op, std.bytes.cmp(least, want), std.bytes.cmp(most, want))
         }
     }
 }
 
-priv fn null_count(group: parquet.RowGroup, at: u64) -> Option<i64> {
-    let m = (group.columns.get_view(at)?).meta_data?
+/// Whether some value from `lo` to `hi` may be in `span`.
+priv fn overlaps(span: Span, lo: u64, hi: u64) -> bool {
+    if lo > hi { return true }
+    if span.outside { !(span.lo <= lo && hi <= span.hi) } else { span.lo <= hi && lo <= span.hi }
+}
+
+/// Whether `op` may hold for a value, given how the smallest and largest one compare.
+priv fn range_may_hold(op: Op, lo: std.Ordering, hi: std.Ordering) -> bool {
+    match op {
+        .Eq => !(lo is .Greater) && !(hi is .Less),
+        .Ne => true,
+        .Lt | .Le => holds(op, lo),
+        .Gt | .Ge => holds(op, hi),
+    }
+}
+
+/// A decimal's smallest or largest value, as its low and high half.
+priv fn stat_decimal(meta: parquet.FileMetaData, at: u64, bytes: [u8]) -> Option<(u64, u64)> {
+    let little = meta.leaves[leaf_of(meta, at)?].phys_type is .Int32 | .Int64
+    if bytes.len() == 0 || bytes.len() > 16 { return .None }
+    let ordered: Vec<u8> = []
+    for i in 0..bytes.len() { ordered.push(bytes[if little { bytes.len() - 1 - i } else { i }]) }
+    .Some(parquet.load_decimal(ordered))
+}
+
+/// The leaf behind column `at`, unless it's nested.
+priv fn leaf_of(meta: parquet.FileMetaData, at: u64) -> Option<u64> {
+    if meta.columns[at].shape is .Leaf(i) { .Some(i) } else { .None }
+}
+
+priv fn null_count(group: parquet.RowGroup, meta: parquet.FileMetaData, at: u64) -> Option<i64> {
+    let m = (group.columns.get_view(leaf_of(meta, at)?)?).meta_data?
     (m.statistics?).null_count
 }
 
 /// The footer's smallest and largest value. The old `min` and `max` fields are ignored: writers
 /// disagreed on their order.
-priv fn byte_range(group: parquet.RowGroup, leaf: parquet.LeafColumn, at: u64) -> Option<(Vec<u8>, Vec<u8>)> {
-    if !leaf.has_type_defined_order { return .None }
-    let m = (group.columns.get_view(at)?).meta_data?
+priv fn byte_range(group: parquet.RowGroup, meta: parquet.FileMetaData, at: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    let leaf = leaf_of(meta, at)?
+    if !meta.leaves[leaf].has_type_defined_order { return .None }
+    let m = (group.columns.get_view(leaf)?).meta_data?
     let s = m.statistics?
     if s.has_min_value && s.has_max_value { .Some((s.min_value.clone(), s.max_value.clone())) } else { .None }
 }

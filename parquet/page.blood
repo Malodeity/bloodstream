@@ -28,6 +28,7 @@ priv fn next_data_page(
     chunk: [u8],
     codec: CompressionCodec,
     pt: PhysicalType,
+    width: u64,
     rem_rows: u64,
     mut sc: QueryScratch,
 ) -> (PageHeader, u64, u64, u64) fails { Error } {
@@ -37,7 +38,7 @@ priv fn next_data_page(
         scan.pos = body_end
         if hdr.page_type == .IndexPage { continue }
         if hdr.page_type == .DictionaryPage {
-            let len = load_dictionary_page(hdr, chunk[body_off..body_end], codec, pt, mut sc)?
+            let len = load_dictionary_page(hdr, chunk[body_off..body_end], codec, pt, width, mut sc)?
             scan.dict_len = .Some(len)
             scan.dict_gen += 1
             continue
@@ -51,6 +52,7 @@ priv fn next_data_page(
 /// Load a dictionary page payload into the typed vector inside `sc`.
 priv fn load_dictionary_payload(
     pt: PhysicalType,
+    width: u64,
     count: u64,
     payload: [u8],
     mut sc: QueryScratch,
@@ -99,6 +101,10 @@ priv fn load_dictionary_payload(
             sc.dict_str_data.push_bytes(entry)
             sc.dict_str_off.push(sc.dict_str_data.len())
         }
+    } else if width > 0 {
+        if count > payload.len() / width { fail .InvalidDictionary }
+        sc.dict_str_data.clear()
+        sc.dict_str_data.push_bytes(payload[0..count * width])
     } else {
         fail .UnsupportedType { code: physical_type_code(pt) }
     }
@@ -110,6 +116,7 @@ priv fn load_dictionary_page(
     body: [u8],
     codec: CompressionCodec,
     pt: PhysicalType,
+    width: u64,
     mut sc: QueryScratch,
 ) -> u64 fails { Error } {
     let dh: DictionaryPageHeader = match hdr.dictionary {
@@ -128,11 +135,11 @@ priv fn load_dictionary_page(
         if body.len() != uncomp {
             fail .InvalidDictionary
         }
-        load_dictionary_payload(pt, cnt, body, mut sc)?
+        load_dictionary_payload(pt, width, cnt, body, mut sc)?
     } else {
         decompress_page_into(codec, body, uncomp, mut sc.zstd, mut sc.dict_buf)?
         let payload: [u8] = sc.dict_buf.view_of()
-        load_dictionary_payload(pt, cnt, payload, mut sc)?
+        load_dictionary_payload(pt, width, cnt, payload, mut sc)?
     }
     cnt
 }
@@ -141,6 +148,8 @@ priv fn load_dictionary_page(
 /// chunk or stored in `sc.page_buf`).
 @derive(Copy, Eq, Show)
 priv struct PreparedPage {
+    /// Level entries, which for a column in a list may be more than its rows.
+    priv entries: u64,
     priv num_values: u64,
     priv non_null: u64,
     priv all_valid: bool,
@@ -163,9 +172,11 @@ priv fn prepare_data_page(
     hdr: PageHeader,
     body: [u8],
     codec: CompressionCodec,
-    is_optional: bool,
+    leaf: LeafColumn,
     mut sc: QueryScratch,
 ) -> PreparedPage fails { Error } {
+    let is_optional = leaf.max_def > 0
+    let is_nested = leaf.max_rep > 0 || leaf.max_def > 1
     if hdr.page_type == .DataPage {
         let h1: DataPageHeader = match hdr.data_v1 {
             .Some(d) => d,
@@ -186,7 +197,18 @@ priv fn prepare_data_page(
         let val_off: u64 = 0
         let all_valid: bool = true
         let non_null: u64 = num_vals
-        if is_optional {
+        let slots = num_vals
+        if is_nested {
+            if h1.def_level_encoding != .Rle || (leaf.max_rep > 0 && h1.rep_level_encoding != .Rle) {
+                fail .UnsupportedEncoding { code: encoding_code(.BitPacked) }
+            }
+            let reps: [u8] = if leaf.max_rep > 0 { read_len_prefixed(raw, mut val_off) ?? { fail .Truncated } } else { [] }
+            let defs = read_len_prefixed(raw, mut val_off) ?? { fail .Truncated }
+            let (sl, nn) = decode_levels(leaf, reps, defs, num_vals, mut sc.def_bits, mut sc.codes, mut sc.defs, mut sc.reps)?
+            slots = sl
+            non_null = nn
+            all_valid = sl == nn
+        } else if is_optional {
             if h1.def_level_encoding == .Rle {
                 let .Some(def_raw) = read_len_prefixed(raw, mut val_off) else { fail .Truncated }
                 let (av, nn) = decode_def_levels_rle(def_raw, num_vals, mut sc.def_bits)?
@@ -208,7 +230,8 @@ priv fn prepare_data_page(
             }
         }
         return PreparedPage {
-            num_values: num_vals,
+            entries: num_vals,
+            num_values: slots,
             non_null: non_null,
             all_valid: all_valid,
             encoding: h1.encoding,
@@ -222,21 +245,22 @@ priv fn prepare_data_page(
             .Some(d) => d,
             .None => fail .InvalidPage,
         }
-        if h2.rep_levels_byte_length > 0 {
+        let rep_len: u64 = h2.rep_levels_byte_length.to_u64()
+        if rep_len > 0 && leaf.max_rep == 0 {
             fail .UnsupportedSchema { msg: "non-empty repetition levels in DataPageV2" }
         }
         let num_vals: u64 = h2.num_values.to_u64()
         if num_vals > MAX_PAGE_VALUES {
             fail .SizeLimit
         }
-        if h2.num_rows.to_u64() != num_vals {
+        if leaf.max_rep == 0 && h2.num_rows.to_u64() != num_vals {
             fail .InvalidPage
         }
         let num_nulls: u64 = h2.num_nulls.to_u64()
         if num_nulls > num_vals {
             fail .InvalidPage
         }
-        let def_len: u64 = h2.def_levels_byte_length.to_u64()
+        let def_len: u64 = rep_len + h2.def_levels_byte_length.to_u64()
         if !is_optional && (num_nulls > 0 || def_len > 0) {
             fail .InvalidPage
         }
@@ -247,7 +271,13 @@ priv fn prepare_data_page(
         }
         let all_valid: bool = num_nulls == 0
         let non_null: u64 = num_vals - num_nulls
-        if !all_valid || (is_optional && def_len > 0) {
+        let slots = num_vals
+        if is_nested {
+            let (sl, nn) = decode_levels(leaf, body[0..rep_len], body[rep_len..def_len], num_vals, mut sc.def_bits, mut sc.codes, mut sc.defs, mut sc.reps)?
+            slots = sl
+            non_null = nn
+            all_valid = sl == nn
+        } else if !all_valid || (is_optional && def_len > 0) {
             let (av, nn) = decode_def_levels_rle(body[0..def_len], num_vals, mut sc.def_bits)?
             if (!all_valid && av) || nn != non_null {
                 fail .InvalidPage
@@ -264,7 +294,8 @@ priv fn prepare_data_page(
             fail .InvalidPage
         }
         return PreparedPage {
-            num_values: num_vals,
+            entries: num_vals,
+            num_values: slots,
             non_null: non_null,
             all_valid: all_valid,
             encoding: h2.encoding,
@@ -274,6 +305,46 @@ priv fn prepare_data_page(
         }
     }
     fail .InvalidPage
+}
+
+/// Decode the levels of a nested column's page, adding them to `all_defs` and `all_reps`, and set
+/// `def_bits` for its slots. A slot is a place for a value: entries that stand for an empty or
+/// missing list have none. Returns the number of slots and of values.
+@overflow(wrap)
+priv fn decode_levels(
+    leaf: LeafColumn, reps: [u8], defs: [u8], n: u64,
+    mut def_bits: Vec<u64>, mut tmp: Vec<u32>, mut all_defs: Vec<u8>, mut all_reps: Vec<u8>,
+) -> (u64, u64) fails { Error } {
+    let at = all_defs.len()
+    if leaf.max_rep > 0 { read_levels(reps, leaf.max_rep, n, mut tmp, mut all_reps)? }
+    read_levels(defs, leaf.max_def, n, mut tmp, mut all_defs)?
+    let ds: [u8] = all_defs[at..at + n]
+    bitset_reset(mut def_bits, n, false)?
+    let bits: [u64] = def_bits.slice_mut(0, bitset_words(n))
+    let slots: u64 = 0
+    let values: u64 = 0
+    for i in 0..n {
+        let has: u64 = if ds[i] == leaf.max_def { 1 } else { 0 }
+        bits[slots >> 6] |= has << (slots & 63)
+        slots += if ds[i] >= leaf.slot_def { 1 } else { 0 }
+        values += has
+    }
+    (slots, values)
+}
+
+/// Append `n` levels of at most `max` to `out`.
+priv fn read_levels(src: [u8], max: u8, n: u64, mut tmp: Vec<u32>, mut out: Vec<u8>) fails { Error } {
+    let _ = decode_rle_u32(src, (8 - max.leading_zeros()).to_u64(), n, mut tmp)?
+    let at = out.len()
+    out.resize_u8(at + n, 0)
+    let dst: [u8] = out.slice_mut(at, at + n)
+    let from: [u32] = tmp[0..n]
+    let top: u32 = 0
+    for i in 0..n {
+        dst[i] = from[i].to_u8()
+        top = if from[i] > top { from[i] } else { top }
+    }
+    if top > max.to_u32() { fail .InvalidRle }
 }
 
 /// Return the number of rows in a V1/V2 data page header without decompressing it.

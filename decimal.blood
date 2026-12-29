@@ -1,0 +1,193 @@
+/// Fixed-point decimals: 128-bit integers with a scale.
+namespace bloodstream
+
+/// Decimals of up to this many digits fit in 64 bits, sign included.
+priv const NARROW_DIGITS: u8 = 18
+
+priv fn is_narrow_decimal(dt: arrow.DataType) -> bool {
+    if dt is .Decimal128 { precision, .. } { precision <= NARROW_DIGITS } else { false }
+}
+
+/// Values too wide for an ordinal, as bytes that sort the same way. `None` for all other types.
+@overflow(wrap)
+priv fn byte_form(a: arrow.Array) -> Option<arrow.Array> needs { std.tasks.Tasks } fails { arrow.Error } {
+    let n = a.len()
+    let (width, bytes) = match a {
+        .FixedSizeBinary(x) => {
+            let v: Vec<u8> = []
+            v.push_bytes(x.raw_data())
+            (x.byte_width(), move v)
+        }
+        .Primitive(x) => {
+            if x.byte_width() != 16 || is_narrow_decimal(x.data_type()) { return .None }
+            let src = x.raw_values()
+            let v: Vec<u8> = Vec.filled(n * 16, 0)
+            std.tasks.par_for_chunks_mut(mut v.slice_mut(0, n * 16), CHUNK * 16) { k, mut dst =>
+                for i in 0..dst.len() / 16 {
+                    let at = (k * CHUNK + i) * 16
+                    let hi = std.bytes.load_u64_le(src, at + 8) ^ SIGN
+                    std.bytes.store_u64_le_slice(mut dst, i * 16, hi.swap_bytes())
+                    std.bytes.store_u64_le_slice(mut dst, i * 16 + 8, std.bytes.load_u64_le(src, at).swap_bytes())
+                }
+            }
+            (16u64, move v)
+        }
+        _ => return .None,
+    }
+    let ends: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { ends.push((i + 1) * width) }
+    let nulls = arrow.NullBuffer.none(n)
+    if a.null_count() > 0 {
+        let nb = arrow.NullBuilder.new()
+        for i in 0..n { if a.is_valid(i) { nb.append_valid() } else { nb.append_null() } }
+        nulls = nb.finish()
+    }
+    .Some(arrow.Array.Binary(arrow.BinaryArray.from_parts(
+        .LargeBinary, buffer_of(offsets_from(ends, true)), buffer_of(move bytes), move nulls, 0, n,
+    )?))
+}
+
+/// `b` with the columns `at` in their [[byte_form]], where they have one.
+priv fn with_byte_forms(b: arrow.RecordBatch, at: Vec<u64>) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { arrow.Error } {
+    let n = b.num_rows()
+    let fields: Vec<arrow.Field> = []
+    let cols: Vec<arrow.Array> = []
+    for i in 0..b.num_columns() {
+        let form: Option<arrow.Array> = if at.contains(i) { byte_form(b.column(i))? } else { .None }
+        let col = form ?? b.column(i).slice(0, n)?
+        fields.push(arrow.Field.new("${i}", col.data_type(), true))
+        cols.push(move col)
+    }
+    arrow.RecordBatch.with_row_count(arrow.Schema.new(move fields), move cols, n)?
+}
+
+/// The low and high half of a decimal in [[byte_form]].
+@inline(always)
+priv fn decimal_in(b: [u8]) -> (u64, u64) {
+    (std.bytes.load_u64_le(b, 8).swap_bytes(), std.bytes.load_u64_le(b, 0).swap_bytes() ^ SIGN)
+}
+
+@inline(always)
+priv fn decimal_to_f64(lo: u64, hi: u64) -> f64 {
+    // Going by the magnitude keeps small negative numbers exact.
+    let (l, h) = magnitude(lo, hi)
+    let x = h.to_f64() * 18_446_744_073_709_551_616.0 + l.to_f64()
+    if hi & SIGN != 0 { -x } else { x }
+}
+
+priv fn ten_to(scale: i8) -> f64 {
+    let out = 1.0
+    for _ in 0..scale { out = out * 10.0 }
+    out
+}
+
+/// Whether a total has more than the 38 digits a decimal can hold.
+priv fn is_too_wide(lo: u64, hi: u64) -> bool {
+    let (l, h) = magnitude(lo, hi)
+    // 10^38.
+    h > 0x4b3b_4ca8_5a86_c47a || (h == 0x4b3b_4ca8_5a86_c47a && l >= 0x098a_2240_0000_0000)
+}
+
+priv fn magnitude(lo: u64, hi: u64) -> (u64, u64) {
+    if hi & SIGN == 0 { return (lo, hi) }
+    negated(lo, hi)
+}
+
+@overflow(wrap)
+priv fn negated(lo: u64, hi: u64) -> (u64, u64) {
+    let l = (lo ^ std.u64.MAX) + 1
+    (l, (hi ^ std.u64.MAX) + if l == 0 { 1 } else { 0 })
+}
+
+/// A constant among the decimals of some scale: it's `lo` and `hi` if `exact`, and otherwise just
+/// above that. Out of range, it's the largest or smallest 128-bit number and not exact.
+@derive(Copy)
+priv struct DecimalSpot {
+    priv lo: u64,
+    priv hi: u64,
+    priv exact: bool,
+}
+
+priv const ABOVE_ALL: DecimalSpot = DecimalSpot { lo: std.u64.MAX, hi: SIGN - 1, exact: false }
+priv const BELOW_ALL: DecimalSpot = DecimalSpot { lo: 0, hi: SIGN, exact: false }
+
+/// Read `[-+]digits[.digits][e[-+]digits]`. `None` if that's not what it is.
+@overflow(wrap)
+priv fn parse_decimal(text: [u8], scale: i8) -> Option<DecimalSpot> {
+    let i: u64 = 0
+    let negative = text.len() > 0 && text[0] == '-'
+    if text.len() > 0 && (text[0] == '-' || text[0] == '+') { i = 1 }
+    let digits: Vec<u8> = []
+    let seen = false
+    let fraction: i64 = 0
+    let after_point = false
+    while i < text.len() {
+        let c = text[i]
+        if c == '.' && !after_point { after_point = true }
+        else if c >= '0' && c <= '9' {
+            seen = true
+            if digits.len() > 0 || c != '0' { digits.push(c) }
+            if after_point { fraction += 1 }
+        } else { break }
+        i += 1
+    }
+    if !seen { return .None }
+    let exponent: i64 = 0
+    if i < text.len() {
+        if text[i] | 32 != 'e' { return .None }
+        i += 1
+        let down = i < text.len() && text[i] == '-'
+        if i < text.len() && (text[i] == '-' || text[i] == '+') { i += 1 }
+        if i >= text.len() { return .None }
+        for c in text[i..text.len()] {
+            if c < '0' || c > '9' { return .None }
+            if exponent < 100_000 { exponent = exponent * 10 + (c - '0').to_i64() }
+        }
+        if down { exponent = 0 - exponent }
+    }
+    if digits.len() == 0 { return .Some(DecimalSpot { lo: 0, hi: 0, exact: true }) }
+    let shift = scale.to_i64() + exponent - fraction
+    let far = if negative { BELOW_ALL } else { ABOVE_ALL }
+    if digits.len().to_i64() + shift > 38 { return .Some(far) }
+    for _ in 0..shift { digits.push('0') }
+    let exact = true
+    for _ in 0..0 - shift { if (digits.pop() ?? '0') != '0' { exact = false } }
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for c in digits {
+        let w = std.u64.mul_wide(lo, 10)
+        lo = w.lo + (c - '0').to_u64()
+        hi = hi * 10 + w.hi + if lo < w.lo { 1 } else { 0 }
+    }
+    if negative {
+        // Round down, away from zero.
+        if !exact { lo += 1; if lo == 0 { hi += 1 } }
+        let (l, h) = negated(lo, hi)
+        lo = l
+        hi = h
+    }
+    .Some(DecimalSpot { lo, hi, exact })
+}
+
+priv fn decimal_spot(v: Value, scale: i8) -> Option<DecimalSpot> {
+    match v {
+        .Int(x) => parse_decimal("${x}", scale),
+        .Float(x) => {
+            if x.is_nan() || x == std.f64.INFINITY { return .Some(ABOVE_ALL) }
+            if x == std.f64.NEG_INFINITY { return .Some(BELOW_ALL) }
+            // The shortest text that reads back as `x` is what whoever wrote it meant: 0.1 is one tenth.
+            parse_decimal("${x}", scale)
+        }
+        .Text(s) => parse_decimal(s, scale),
+        .Bool(_) => .None,
+    }
+}
+
+/// How a decimal compares with a constant. Never `Equal` to one that's between two decimals.
+@inline(always)
+priv fn compare_decimal(lo: u64, hi: u64, with: DecimalSpot) -> std.Ordering {
+    let (a, b) = (hi ^ SIGN, with.hi ^ SIGN)
+    if a != b { return if a < b { .Less } else { .Greater } }
+    if lo != with.lo { return if lo < with.lo { .Less } else { .Greater } }
+    if with.exact { .Equal } else { .Less }
+}
