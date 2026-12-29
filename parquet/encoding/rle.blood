@@ -399,8 +399,16 @@ priv fn decode_rle_u32_slice(
             decode_bp_le7(src, pos, bulk, 4, mut dst, done); pos += bulk * 4; done += n_bulk
         } else if bit_width == 5 {
             decode_bp_le7(src, pos, bulk, 5, mut dst, done); pos += bulk * 5; done += n_bulk
-        } else if bit_width == 1 || bit_width == 2 || bit_width == 3 || bit_width == 6 || bit_width == 7 {
-            decode_bp_le7(src, pos, bulk, bit_width, mut dst, done); pos += bulk * bit_width; done += n_bulk
+        } else if bit_width == 6 {
+            decode_bp_le7(src, pos, bulk, 6, mut dst, done); pos += bulk * 6; done += n_bulk
+        } else if bit_width == 7 {
+            decode_bp_le7(src, pos, bulk, 7, mut dst, done); pos += bulk * 7; done += n_bulk
+        } else if bit_width == 1 {
+            decode_bp_le7(src, pos, bulk, 1, mut dst, done); pos += bulk * 1; done += n_bulk
+        } else if bit_width == 2 {
+            decode_bp_le7(src, pos, bulk, 2, mut dst, done); pos += bulk * 2; done += n_bulk
+        } else if bit_width == 3 {
+            decode_bp_le7(src, pos, bulk, 3, mut dst, done); pos += bulk * 3; done += n_bulk
         } else {
             for _ in 0..bulk {
                 unpack8_u32(src, pos, bit_width, mut dst, done)

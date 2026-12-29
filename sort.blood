@@ -39,7 +39,7 @@ pub fn sort_batch(b: arrow.RecordBatch, keys: [SortKey]) -> arrow.RecordBatch ne
 
 /// Ordinals for numbers. For strings and binary, each distinct value's rank.
 priv fn sort_ordinals(a: arrow.Array, name: str) -> Vec<u64> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
-    if byte_form(a)? is .Some(w) { return sort_ordinals(w, name)? }
+    if sort_form(a)? is .Some(w) { return sort_ordinals(w, name)? }
     if a is .Binary(x) {
         let c = encode_strings(x)
         let rank = rank_strings(bytes_column(x), c.first_row)

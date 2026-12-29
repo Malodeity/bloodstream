@@ -62,6 +62,27 @@ priv fn with_byte_forms(b: arrow.RecordBatch, at: Vec<u64>) -> Option<arrow.Reco
     .Some(arrow.RecordBatch.with_row_count(arrow.Schema.new(move fields), move cols, n)?)
 }
 
+/// [[byte_form]], or plain integers when they're all small enough for that, as sums mostly are.
+priv fn sort_form(a: arrow.Array) -> Option<arrow.Array> needs { std.tasks.Tasks } fails { arrow.Error } {
+    if a is .Primitive(x) && has_byte_form(a) {
+        let src = x.raw_values()
+        let n = a.len()
+        let small = std.tasks.par_map_dynamic(chunks(n), 1) { k =>
+            for i in k * CHUNK..chunk_end(k, n) {
+                if std.bytes.load_u64_le(src, i * 16 + 8) != sign_of(std.bytes.load_u64_le(src, i * 16)) { break false }
+            } else { true }
+        }
+        if !small.contains(false) {
+            let out: Vec<u8> = Vec.filled(n * 8, 0)
+            std.tasks.par_for_chunks_mut(mut out.slice_mut(0, n * 8), CHUNK * 8) { k, mut dst =>
+                for i in 0..dst.len() / 8 { std.bytes.store_u64_le_slice(mut dst, i * 8, std.bytes.load_u64_le(src, (k * CHUNK + i) * 16)) }
+            }
+            return .Some(.Primitive(arrow.PrimitiveArray.from_parts(.Int64, buffer_of(move out), gather_nulls(a, numbers(n), false)?, 0, n)?))
+        }
+    }
+    byte_form(a)?
+}
+
 priv fn has_byte_form(a: arrow.Array) -> bool {
     match a { .FixedSizeBinary(_) => true, .Primitive(x) => x.byte_width() == 16 && !is_narrow_decimal(x.data_type()), _ => false }
 }

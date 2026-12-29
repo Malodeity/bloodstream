@@ -435,7 +435,7 @@ priv fn gather_some(b: arrow.RecordBatch, names: [str], rows: [u64]) -> arrow.Re
 /// The first `k` of [[sort_indices]].
 priv fn first_rows(b: arrow.RecordBatch, keys: [SortKey], k: u64) -> Vec<u64> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     let first = b.column(column_index(b, keys[0].column)?)
-    let likely: Option<Vec<u64>> = if byte_form(first)? is .Some(w) { likely_rows(w, keys[0], k)? } else { likely_rows(first, keys[0], k)? }
+    let likely: Option<Vec<u64>> = if sort_form(first)? is .Some(w) { likely_rows(w, keys[0], k)? } else { likely_rows(first, keys[0], k)? }
     if likely is .Some(rows) {
         let names: Vec<str> = []
         for s in keys { if !names.contains(s.column) { names.push(s.column.clone()) } }

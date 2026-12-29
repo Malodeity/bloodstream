@@ -49,8 +49,10 @@ pub fn group_by(
 }
 
 priv fn group_all(b: arrow.RecordBatch, key_at: [u64], plans: [Plan]) -> Grouped needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let large = key_at.len() > 0 && b.num_rows() >= CHUNK * 2
+    if large && too_varied(b, key_at) { return group_split(b, key_at, plans)? }
     let first = group_chunk(b, key_at, plans, 0)
-    if key_at.len() > 0 && b.num_rows() >= CHUNK * 2 && is_varied(first.0.len()) { return group_split(b, key_at, plans)? }
+    if large && is_varied(first.0.len()) { return group_split(b, key_at, plans)? }
     merge_parts(b, key_at, plans, group_chunks(b, key_at, plans, move first))?
 }
 
@@ -271,9 +273,17 @@ priv fn summarize(
 priv fn group_piece(
     b: arrow.RecordBatch, key_at: [u64], plans: [Plan], force: bool,
 ) -> Grouped needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let none = Grouped { groups: 0, first_row: [], states: [] }
+    if !force && too_varied(b, key_at) { return none }
     let first = group_chunk(b, key_at, plans, 0)
-    if !force && is_varied(first.0.len()) { return Grouped { groups: 0, first_row: [], states: [] } }
+    if !force && is_varied(first.0.len()) { return none }
     merge_parts(b, key_at, plans, group_chunks(b, key_at, plans, move first))?
+}
+
+/// Whether a glance at the first keys already shows that hardly any repeat.
+priv fn too_varied(b: arrow.RecordBatch, key_at: [u64]) -> bool {
+    let n = CHUNK / 8
+    b.num_rows() >= CHUNK / 2 && number_rows(b, key_at, 0, n).first_row.len() > n / 8 * 7
 }
 
 priv fn columns_needed(key_at: [u64], plans: [Plan]) -> Vec<u64> {
@@ -488,7 +498,9 @@ priv fn total_up(b: arrow.RecordBatch, plans: [Plan], ids: [u32], rows: [u64], b
             }
             .Ints { signed } => {
                 if values.ords.len() == 0 { values.ords = ordinals_near(b, p.column, near, rows, base, ids.len()) }
-                out.push(sum_ints(values.ords, used, groups + 1, signed))
+                let dt = col.data_type()
+                let small = dt is .Int8 | .Int16 | .Int32 | .UInt8 | .UInt16 | .UInt32
+                out.push(if small { sum_small(values.ords, used, groups + 1, signed) } else { sum_ints(values.ords, used, groups + 1, signed) })
             }
             .Best { float, max } => {
                 if values.ords.len() == 0 { values.ords = ordinals_near(b, p.column, near, rows, base, ids.len()) }
@@ -601,6 +613,18 @@ priv fn sum_floats(bits: [u64], ids: [u32], groups: u64) -> Vec<u64> {
 
 @inline(always)
 priv fn add_float(mut sums: [u64], g: u64, v: f64) { sums[g] = (std.f64.from_bits(sums[g]) + v).to_bits() }
+
+/// [[sum_ints]] for numbers of 32 bits or less, which can't outgrow 64 bits in one piece.
+@overflow(wrap)
+priv fn sum_small(ords: [u64], ids: [u32], groups: u64, signed: bool) -> State {
+    let a: Vec<u64> = Vec.filled(groups, 0)
+    let sums: [u64] = a.slice_mut(0, groups)
+    let flip = if signed { SIGN } else { 0 }
+    for i in 0..ids.len() { sums[ids[i].to_u64()] += ords[i] ^ flip }
+    let b: Vec<u64> = Vec.filled(groups, 0)
+    if signed { for g in 0..groups { b[g] = sign_of(a[g]) } }
+    State { a: move a, b: move b }
+}
 
 priv fn sum_ints(ords: [u64], ids: [u32], groups: u64, signed: bool) -> State {
     let a: Vec<u64> = Vec.filled(groups, 0)

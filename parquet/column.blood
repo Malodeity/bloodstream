@@ -158,13 +158,16 @@ priv fn decode_fixed_page(
     } else if pp.encoding == .PlainDictionary || pp.encoding == .RleDictionary {
         let .Some(n) = dict_len else { fail .InvalidDictionary }
         decode_dict_codes(pay, pp.non_null, mut codes)?
-        for_each_valid(pp, def_bits) { row, v =>
-            let code = codes[v].to_u64()
-            if code >= n { fail Error.InvalidDictionary }
-            if width == 8 {
-                std.bytes.store_u64_le_slice(mut dst, row * 8, dict_i64[code].to_u64())
-            } else {
-                std.bytes.store_u32_le_slice(mut dst, row * 4, dict_i32[code].to_u32())
+        let at: [u32] = codes[0..pp.non_null]
+        if highest(at) >= n && at.len() > 0 { fail .InvalidDictionary }
+        if pp.all_valid && width == 8 {
+            for i in 0..at.len() { std.bytes.store_u64_le_slice(mut dst, i * 8, dict_i64[at[i].to_u64()].to_u64()) }
+        } else if pp.all_valid {
+            for i in 0..at.len() { std.bytes.store_u32_le_slice(mut dst, i * 4, dict_i32[at[i].to_u64()].to_u32()) }
+        } else {
+            for_each_valid(pp, def_bits) { row, v =>
+                if width == 8 { std.bytes.store_u64_le_slice(mut dst, row * 8, dict_i64[at[v].to_u64()].to_u64()) }
+                else { std.bytes.store_u32_le_slice(mut dst, row * 4, dict_i32[at[v].to_u64()].to_u32()) }
             }
         }
     } else if pp.encoding == .DeltaBinaryPacked {
@@ -648,6 +651,12 @@ priv fn append_bool_page(
     out.append_n(pp.num_values - next, false)
 }
 
+priv fn highest(codes: [u32]) -> u64 {
+    let top: u32 = 0
+    for c in codes { top = if c > top { c } else { top } }
+    top.to_u64()
+}
+
 /// Append a page's dictionary codes, four bytes each. Nulls get zero.
 priv fn append_codes_page(
     pp: PreparedPage, pay: [u8], dict_len: u64, def_bits: [u64], mut codes: Vec<u32>, mut values: Vec<u8>,
@@ -656,9 +665,7 @@ priv fn append_codes_page(
     values.resize_u8(at + pp.num_values * 4, 0)
     if pp.non_null == 0 { return }
     decode_dict_codes(pay, pp.non_null, mut codes)?
-    let top: u32 = 0
-    for c in codes[0..pp.non_null] { top = if c > top { c } else { top } }
-    if top.to_u64() >= dict_len { fail .InvalidDictionary }
+    if highest(codes[0..pp.non_null]) >= dict_len { fail .InvalidDictionary }
     let dst: [u8] = values.slice_mut(at, at + pp.num_values * 4)
     if pp.all_valid { for i in 0..pp.non_null { std.bytes.store_u32_le_slice(mut dst, i * 4, codes[i]) } }
     else { for_each_valid(pp, def_bits) { row, v => std.bytes.store_u32_le_slice(mut dst, row * 4, codes[v]) } }
