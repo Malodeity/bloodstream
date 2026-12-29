@@ -197,3 +197,58 @@ test "join keeps every match when a null key hides a duplicate" {
         assert i64s(join(left, right, ["k"], ["k"], .Left)?, "row") == [.Some(0), .Some(1), .None]
     }
 }
+
+test "keys that rarely repeat group, sort and join correctly" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Each key appears twice, half the table apart. Lengths straddle the 15 bytes that fit in a tag.
+        let half: u64 = 100_000
+        let n = half * 2
+        let names: Vec<str> = []
+        let xs: Vec<i64> = []
+        for i in 0..n {
+            let id = (i % half) * 7919 % half
+            names.push(if id % 2 == 0 { "customer-${id}" } else { "customer-number-${id}" })
+            xs.push(i.to_i64())
+        }
+        let schema = arrow.Schema.new([arrow.Field.new("name", .Utf8, true), arrow.Field.new("x", .Int64, true)])
+        let b = arrow.RecordBatch.new(move schema, [arrow.Array.from_strs(names)?, arrow.Array.from_i64s(xs)])?
+
+        // Groups come out in order of first appearance, so group `i` holds rows `i` and `i + half`.
+        let g = group_by(b, ["name"], [Agg { op: .Sum, column: "x", name: "s" }, Agg { op: .Max, column: "x", name: "m" }])?
+        assert g.num_rows() == half
+        let s = i64s(g, "s")
+        let m = i64s(g, "m")
+        let right = for i in 0..half {
+            if s[i] != .Some((i * 2 + half).to_i64()) || m[i] != .Some((i + half).to_i64()) { break false }
+        } else { true }
+        assert right
+
+        let sorted = strs(sort_batch(b, [SortKey { column: "name" }])?, "name")?
+        let ordered = for i in 1..n {
+            let .Some(x) = sorted[i - 1] else { break false }
+            let .Some(y) = sorted[i] else { break false }
+            if x > y { break false }
+        } else { true }
+        assert ordered
+
+        let j = join(b, g, ["name"], ["name"], .Inner)?
+        assert j.num_rows() == n
+        assert i64s(j, "m")[half + 3] == .Some((half + 3).to_i64())
+    }
+}
+
+test "different strings with the same hash stay apart" {
+    let a = arrow.Array.from_strs(["a string of 25 characters", "another one that is 25 in", "a string of 25 characters"])?
+    if a is .Binary(x) {
+        let t = string_tags(x, 0, 3)
+        assert t.extra[0] == t.extra[1]
+        // Real collisions are too hard to find, so pretend.
+        let c = encode_run([9, 9, 9], t.extra, [], 0, .Some(bytes_column(x)), 0)
+        assert c.codes == [0, 1, 0]
+        let slots = fresh_slots([9, 9], 64)
+        let table = KeyTable { slots: move slots, tags: [9, 9], extra: [t.extra[0], t.extra[1]], rows: [0, 1] }
+        let found: Vec<u32> = [NO_CODE, NO_CODE, NO_CODE]
+        look_up(table, .Some(bytes_column(x)), [9, 9, 9], t.extra, .Some(bytes_column(x)), 0, mut found.slice_mut(0, 3))
+        assert found == [0, 1, 0]
+    }
+}

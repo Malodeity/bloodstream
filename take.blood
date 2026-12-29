@@ -6,24 +6,36 @@ priv const NO_ROW: u64 = std.u64.MAX
 
 /// Copy the given rows of `a`, in order. Rows may repeat.
 pub fn take(a: arrow.Array, rows: [u64]) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
-    let n = a.len()
-    for r in rows {
-        if r >= n { fail arrow.Error.OutOfBounds }
-    }
-    gather(a, rows)?
+    check_rows(rows, a.len())?
+    gather(a, rows, false)?
 }
 
 /// [[take]] on every column of a batch.
 pub fn take_batch(b: arrow.RecordBatch, rows: [u64]) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    check_rows(rows, b.num_rows())?
+    gather_batch(b, rows)?
+}
+
+priv fn check_rows(rows: [u64], n: u64) needs { std.tasks.Tasks } fails { arrow.Error } {
+    let highest = std.tasks.par_map_dynamic(chunks(rows.len()), 1) { k =>
+        let top: u64 = 0
+        for r in rows[k * CHUNK..chunk_end(k, rows.len())] { top = if r > top { r } else { top } }
+        top
+    }
+    for h in highest { if h >= n { fail .OutOfBounds } }
+}
+
+/// [[take_batch]] for rows known to be in range.
+priv fn gather_batch(b: arrow.RecordBatch, rows: [u64]) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     let cols: Vec<arrow.Array> = Vec.with_capacity(b.num_columns())
-    for i in 0..b.num_columns() { cols.push(take(b.column(i), rows)?) }
+    for i in 0..b.num_columns() { cols.push(gather(b.column(i), rows, false)?) }
     arrow.RecordBatch.with_row_count(b.schema().to_owned(), move cols, rows.len())?
 }
 
-/// Copy rows that are in range or `NO_ROW`.
-priv fn gather(a: arrow.Array, rows: [u64]) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+/// Copy rows that are in range, or `NO_ROW` if `gaps` is set.
+priv fn gather(a: arrow.Array, rows: [u64], gaps: bool) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     let n = rows.len()
-    let nulls = gather_nulls(a, rows)?
+    let nulls = gather_nulls(a, rows, gaps)?
     match a {
         .Boolean(x) => {
             let bits = arrow.BitmapBuilder.with_capacity(n)
@@ -52,17 +64,15 @@ priv fn has_no_row(rows: [u64]) -> bool {
 }
 
 /// Validity for the gathered rows, one byte of bits at a time.
-priv fn gather_nulls(a: arrow.Array, rows: [u64]) -> arrow.NullBuffer needs { std.tasks.Tasks } fails { arrow.Error } {
+priv fn gather_nulls(a: arrow.Array, rows: [u64], gaps: bool) -> arrow.NullBuffer needs { std.tasks.Tasks } fails { arrow.Error } {
     let n = rows.len()
     let all_valid = a.null_count() == 0
-    let missing = all_valid && has_no_row(rows)
+    let missing = gaps && all_valid && has_no_row(rows)
     if all_valid && !missing { return arrow.NullBuffer.none(n) }
     let bits: Vec<u8> = Vec.filled((n + 7) / 8, 0)
     std.tasks.par_for_chunks_mut(mut bits.slice_mut(0, (n + 7) / 8), CHUNK / 8) { k, mut dst =>
-        for i in k * CHUNK..chunk_end(k, n) {
-            let r = rows[i]
-            if r != NO_ROW && (all_valid || a.is_valid(r)) { dst[(i - k * CHUNK) / 8] |= 1u8 << (i % 8).to_u8() }
-        }
+        let ok = valid_rows(a, rows[k * CHUNK..chunk_end(k, n)], 0, chunk_end(k, n) - k * CHUNK)
+        for i in 0..ok.len() { dst[i / 8] |= (if ok[i] { 1u8 } else { 0 }) << (i % 8).to_u8() }
     }
     arrow.NullBuffer.from_buffer(buffer_of(move bits), 0, n)?
 }
@@ -111,60 +121,55 @@ priv fn gather_strings(x: arrow.BinaryArray, rows: [u64]) -> (Vec<u8>, Vec<u8>) 
     let n = rows.len()
     let col = bytes_column(x)
     let has_nulls = x.null_count() > 0
-    let sizes = std.tasks.par_map_dynamic(chunks(n), 1) { k =>
-        let size: u64 = 0
-        for i in k * CHUNK..chunk_end(k, n) {
-            let (from, to) = span_of(x, col, has_nulls, rows[i])
-            size += to - from
+    let w: u64 = if col.large { 8 } else { 4 }
+    // First each chunk's ends counted from its own start, then moved to where the chunk starts.
+    let ends: Vec<u64> = Vec.filled(n, 0)
+    std.tasks.par_for_chunks_mut(mut ends.slice_mut(0, n), CHUNK) { k, mut dst =>
+        let end: u64 = 0
+        for i in 0..dst.len() {
+            let (from, to) = span_of(x, col, has_nulls, rows[k * CHUNK + i])
+            end += to - from
+            dst[i] = end
         }
-        size
     }
     let starts: Vec<u64> = []
     let total: u64 = 0
-    for s in sizes {
+    for k in chunks(n) {
         starts.push(total)
-        total += s
+        total += ends[chunk_end(k, n) - 1]
     }
     if !col.large && total > std.i32.MAX.to_u64() { fail arrow.Error.IntegerOverflow }
-
-    let w: u64 = if col.large { 8 } else { 4 }
     let offsets: Vec<u8> = Vec.filled((n + 1) * w, 0)
     std.tasks.par_for_chunks_mut(mut offsets.slice_mut(w, (n + 1) * w), CHUNK * w) { k, mut dst =>
-        let end = starts[k]
-        for i in 0..dst.len() / w {
-            let (from, to) = span_of(x, col, has_nulls, rows[k * CHUNK + i])
-            end += to - from
-            if w == 8 { std.bytes.store_u64_le_slice(mut dst, i * 8, end) } else { std.bytes.store_u32_le_slice(mut dst, i * 4, end.to_u32()) }
-        }
+        let base = starts[k]
+        let own: [u64] = ends[k * CHUNK..chunk_end(k, n)]
+        if w == 8 { for i in 0..own.len() { std.bytes.store_u64_le_slice(mut dst, i * 8, base + own[i]) } }
+        else { for i in 0..own.len() { std.bytes.store_u32_le_slice(mut dst, i * 4, (base + own[i]).to_u32()) } }
     }
 
     // Fill the bytes in equal blocks. A value on a block's edge is copied in part by each side.
-    let out = BytesColumn { offsets, data: [], base: 0, large: col.large }
     let data: Vec<u8> = Vec.filled(total, 0)
     std.tasks.par_for_chunks_mut(mut data.slice_mut(0, total), BLOCK) { k, mut dst =>
         let start = k * BLOCK
-        // The last row that begins at or before this block.
-        let lo: u64 = 0
-        let hi = n
-        while hi - lo > 1 {
-            let mid = (lo + hi) / 2
-            if bounds_of(out, mid).0 <= start { lo = mid } else { hi = mid }
-        }
-        let i = lo
+        // The chunk, then the row, that this block starts in.
+        let c = first_above(starts, start) - 1
+        let i = c * CHUNK + first_above(ends[c * CHUNK..chunk_end(c, n)], start - starts[c])
+        let skip = if i == c * CHUNK { start - starts[c] } else { start - starts[c] - ends[i - 1] }
         let at: u64 = 0
         while at < dst.len() {
-            let (from, to) = bounds_of(out, i)
-            let r = rows[i]
+            let (from, to) = span_of(x, col, has_nulls, rows[i])
             i += 1
-            if to <= start + at { continue }
-            let skip = start + at - from
-            let src = bounds_of(col, r).0 + skip
-            let len = if to - start < dst.len() { to - start - at } else { dst.len() - at }
+            let src = from + skip
+            let len = to - src
+            skip = 0
             // Short values are copied as whole words where there is room.
             if len <= 16 && src + 16 <= col.data.len() && at + 16 <= dst.len() {
                 std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(col.data, src))
                 std.bytes.store_u64_le_slice(mut dst, at + 8, std.bytes.load_u64_le(col.data, src + 8))
+            } else if len <= 32 && src + 32 <= col.data.len() && at + 32 <= dst.len() {
+                for w in 0..4 { std.bytes.store_u64_le_slice(mut dst, at + w * 8, std.bytes.load_u64_le(col.data, src + w * 8)) }
             } else {
+                len = if len < dst.len() - at { len } else { dst.len() - at }
                 let _ = std.slice.copy_bytes(mut dst[at..at + len], col.data[src..src + len])
             }
             at += len

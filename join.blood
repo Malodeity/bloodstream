@@ -25,7 +25,7 @@ pub fn join(
     if left_on.len() == 0 || left_on.len() != right_on.len() { fail Error.KeyMismatch }
     if left.num_rows() >= NO_CODE.to_u64() || right.num_rows() >= NO_CODE.to_u64() { fail arrow.Error.SizeLimit }
     let right_keys: Vec<u64> = []
-    let keys = JoinCodes { left: [], right: [], count: 0 }
+    let keys = JoinCodes { left: [], right: [], count: 0, unique: false }
     for i in 0..left_on.len() {
         let l = column_index(left, left_on[i])?
         let r = column_index(right, right_on[i])?
@@ -42,7 +42,7 @@ pub fn join(
         let copies = std.tasks.par_map_dynamic(numbers(left.num_columns()), 1) { i => try left.column(i).slice(0, left.num_rows()) }
         for c in move copies { cols.push(c?) }
     } else {
-        for i in 0..left.num_columns() { cols.push(gather(left.column(i), m.left)?) }
+        for i in 0..left.num_columns() { cols.push(gather(left.column(i), m.left, false)?) }
     }
     for f in left.schema().fields { fields.push(f.clone()) }
     for i in 0..right.num_columns() {
@@ -51,7 +51,7 @@ pub fn join(
         while name_taken(fields, f.name) { f.name.push("_right") }
         if kind is .Left { f.nullable = true }
         fields.push(move f)
-        cols.push(gather(right.column(i), m.right)?)
+        cols.push(gather(right.column(i), m.right, kind is .Left)?)
     }
     arrow.RecordBatch.with_row_count(arrow.Schema.new(move fields), move cols, m.right.len())?
 }
@@ -74,6 +74,19 @@ priv struct Matches {
 /// Pair up rows with equal codes, in left order and then right order.
 @overflow(wrap)
 priv fn match_rows(keys: JoinCodes, kind: JoinKind) -> Matches needs { std.tasks.Tasks } {
+    if keys.unique {
+        let codes: [u32] = keys.left
+        let n = codes.len()
+        let missing = kind is .Inner && for c in codes { if c == NO_CODE { break true } } else { false }
+        if !missing {
+            let right: Vec<u64> = Vec.filled(n, 0)
+            std.tasks.par_for_chunks_mut(mut right.slice_mut(0, n), CHUNK) { k, mut dst =>
+                for i in 0..dst.len() { dst[i] = row_of(codes[k * CHUNK + i]) }
+            }
+            return Matches { left: [], right: move right, in_order: true }
+        }
+        return lay_out(std.tasks.par_map_dynamic(chunks(n), 1) { k => match_unique(codes, k * CHUNK, chunk_end(k, n)) })
+    }
     // Right rows sorted by code: those with code `c` are `rows[start[c]..start[c + 1]]`.
     let start: Vec<u64> = Vec.filled(keys.count + 2, 0)
     for c in keys.right { if c != NO_CODE { start[c.to_u64() + 2] += 1 } }
@@ -103,7 +116,14 @@ priv fn match_rows(keys: JoinCodes, kind: JoinKind) -> Matches needs { std.tasks
             return Matches { left: [], right: move right, in_order: true }
         }
     }
-    let parts = std.tasks.par_map_dynamic(chunks(n), 1) { k => match_run(codes, k * CHUNK, chunk_end(k, n), start, rows, kind) }
+    lay_out(std.tasks.par_map_dynamic(chunks(n), 1) { k => match_run(codes, k * CHUNK, chunk_end(k, n), start, rows, kind) })
+}
+
+@inline(always)
+priv fn row_of(code: u32) -> u64 { if code == NO_CODE { NO_ROW } else { code.to_u64() } }
+
+/// Put the chunks' matches end to end.
+priv fn lay_out(move parts: Vec<Matches>) -> Matches needs { std.tasks.Tasks } {
     let left: Vec<Vec<u64>> = []
     let right: Vec<Vec<u64>> = []
     for p in move parts {
@@ -112,6 +132,23 @@ priv fn match_rows(keys: JoinCodes, kind: JoinKind) -> Matches needs { std.tasks
         right.push(move r)
     }
     Matches { left: join_parts(left), right: join_parts(right), in_order: false }
+}
+
+/// Rows with a match, when codes are right row numbers. Writes every row and only keeps the
+/// position moving for matches, so there is no branch to mispredict.
+@overflow(wrap)
+priv fn match_unique(codes: [u32], from: u64, to: u64) -> Matches {
+    let left: Vec<u64> = Vec.filled(to - from + 1, 0)
+    let right: Vec<u64> = Vec.filled(to - from + 1, 0)
+    let at: u64 = 0
+    for l in from..to {
+        left[at] = l
+        right[at] = codes[l].to_u64()
+        at += if codes[l] != NO_CODE { 1 } else { 0 }
+    }
+    left.truncate(at)
+    right.truncate(at)
+    Matches { left: move left, right: move right, in_order: false }
 }
 
 @overflow(wrap)

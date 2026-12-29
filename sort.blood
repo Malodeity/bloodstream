@@ -29,7 +29,7 @@ pub fn sort_indices(b: arrow.RecordBatch, keys: [SortKey]) -> Vec<u64> needs { s
 
 /// Sort a batch. See [[sort_indices]].
 pub fn sort_batch(b: arrow.RecordBatch, keys: [SortKey]) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
-    take_batch(b, sort_indices(b, keys)?)?
+    gather_batch(b, sort_indices(b, keys)?)?
 }
 
 /// Ordinals for numbers. For strings and binary, each distinct value's rank.
