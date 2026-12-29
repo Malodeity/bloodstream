@@ -1125,8 +1125,10 @@ priv fn row_table(tags: [u64], ok: [bool], lo: u64, span: u64) -> Option<Vec<u32
 }
 
 /// Set `NO_CODE` where `ok` is false. An empty `ok` means every row is fine.
-priv fn clear_codes(mut codes: Vec<u32>, ok: [bool]) {
-    for i in 0..ok.len() { if !ok[i] { codes[i] = NO_CODE } }
+priv fn clear_codes(mut codes: Vec<u32>, ok: [bool]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut codes.slice_mut(0, ok.len()), CHUNK) { k, mut dst =>
+        for i in 0..dst.len() { dst[i] = if ok[k * CHUNK + i] { dst[i] } else { NO_CODE } }
+    }
 }
 
 /// Combine two key columns' codes into one numbering.

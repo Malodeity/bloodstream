@@ -43,26 +43,42 @@ priv fn join_for(
 
     let fields: Vec<arrow.Field> = []
     let cols: Vec<arrow.Array> = []
+    // Every column at once: the left ones, then the right ones.
     let n = m.right.len()
-    let copies = std.tasks.par_map_dynamic(numbers(left.num_columns()), 1) { i =>
-        let whole = m.in_order && is_kept(keep, left.schema().fields[i].name)
-        let a: Option<arrow.Array> = if whole { try left.column(i).slice(0, n) } else { .Some(.Null(arrow.NullArray.new(n))) }
+    let width = left.num_columns()
+    let done = std.tasks.par_map_dynamic(numbers(width + right.num_columns()), 1) { i =>
+        let a: Option<arrow.Array> = if i < width { try joined_left(left, i, m, keep) }
+            else if right_keys.contains(i - width) || !may_be_kept(keep, right.schema().fields[i - width].name) { .Some(.Null(arrow.NullArray.new(0))) }
+            else { try gather(right.column(i - width), m.right, kind is .Left) }
         a
     }
-    for c in move copies { cols.push(c ?? left.column(cols.len()).slice(0, n)?) }
-    if !m.in_order {
-        for i in 0..cols.len() { if is_kept(keep, left.schema().fields[i].name) { cols[i] = gather(left.column(i), m.left, false)? } }
-    }
+    let rights: Vec<Option<arrow.Array>> = []
+    // A task can't pass on several kinds of error, so a failed column runs again here to raise its own.
+    for a in move done { if cols.len() < width { cols.push(a ?? joined_left(left, cols.len(), m, keep)?) } else { rights.push(move a) } }
     for f in left.schema().fields { fields.push(f.clone()) }
     for i in 0..right.num_columns() {
         if right_keys.contains(i) { continue }
         let f = right.schema().fields[i].clone()
         while name_taken(fields, f.name) { f.name.push("_right") }
         if kind is .Left { f.nullable = true }
-        cols.push(if is_kept(keep, f.name) { gather(right.column(i), m.right, kind is .Left)? } else { arrow.Array.Null(arrow.NullArray.new(n)) })
+        cols.push(if is_kept(keep, f.name) { std.mem.take(mut rights[i]) ?? gather(right.column(i), m.right, kind is .Left)? } else { arrow.Array.Null(arrow.NullArray.new(n)) })
         fields.push(move f)
     }
     with_columns(arrow.Schema.new(move fields), move cols, n)?
+}
+
+priv fn joined_left(
+    left: arrow.RecordBatch, i: u64, m: Matches, keep: Option<Vec<str>>,
+) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    if !is_kept(keep, left.schema().fields[i].name) { return .Null(arrow.NullArray.new(m.right.len())) }
+    if m.in_order { left.column(i).slice(0, left.num_rows())? } else { gather(left.column(i), m.left, false)? }
+}
+
+/// [[is_kept]] for a right column, whose name may yet get longer.
+priv fn may_be_kept(keep: Option<Vec<str>>, name: str) -> bool {
+    let .Some(names) = keep else { return true }
+    for k in names { if k.starts_with(name) { return true } }
+    false
 }
 
 priv fn is_kept(keep: Option<Vec<str>>, name: str) -> bool { if keep is .Some(names) { names.contains(name) } else { true } }

@@ -64,8 +64,14 @@ priv fn finish_groups(
     let out: Vec<arrow.Array> = []
     for i in key_at { fields.push(b.schema().fields[i].clone()) }
     for i in key_at { out.push(gather(b.column(i), g.first_row, false)?) }
-    for i in 0..aggs.len() {
-        let col = finish(b, aggs[i].op, plans[outputs[i].total], g.states, outputs[i])?
+    let done = std.tasks.par_map_dynamic(numbers(aggs.len()), 1) { i =>
+        let a: Option<arrow.Array> = try finish(b, aggs[i].op, plans[outputs[i].total], g.states, outputs[i])
+        a
+    }
+    // A task can't pass on several kinds of error, so a failed column runs again here to raise its own.
+    for a in move done {
+        let i = out.len() - key_at.len()
+        let col = a ?? finish(b, aggs[i].op, plans[outputs[i].total], g.states, outputs[i])?
         fields.push(arrow.Field.new(aggs[i].name, col.data_type(), !(aggs[i].op is .Count | .CountRows)))
         out.push(move col)
     }
@@ -507,7 +513,13 @@ priv fn total_up(b: arrow.RecordBatch, plans: [Plan], ids: [u32], rows: [u64], b
                 out.push(best_values(values.ords, used, groups + 1, float, max))
             }
             .Decimals => out.push(sum_decimals(col, used, rows, base, groups + 1)),
-            .BestBytes { max } => out.push(best_strings(col, used, rows, base, groups + 1, max)),
+            .BestBytes { max } => {
+                if col is .Binary(x) {
+                    let c = if rows.len() > 0 { bytes_column(x) } else if values.skip is .Some(s) { BytesColumn { skip: s, ..bytes_column(x) } } else { key_bytes(x, base, base + ids.len(), 8) }
+                    values.skip = .Some(c.skip)
+                    out.push(best_strings(c, used, rows, base, groups + 1, max))
+                }
+            }
         }
     }
     out
@@ -532,6 +544,8 @@ priv struct Values {
     priv ords: Vec<u64>,
     /// `f64` bits.
     priv bits: Vec<u64>,
+    /// How many leading bytes the piece's strings share, once known.
+    priv skip: Option<u64> = .None,
     /// From [[sum_up]], if used.
     priv wide: Vec<u64>,
 }
@@ -675,22 +689,19 @@ priv fn every_fourth(wide: [u64], k: u64) -> Vec<u64> {
 }
 
 /// Most strings lose on their first 8 bytes, so those are kept at hand for the best so far.
-priv fn best_strings(col: arrow.Array, ids: [u32], rows: [u64], base: u64, groups: u64, max: bool) -> State {
+priv fn best_strings(c: BytesColumn, ids: [u32], rows: [u64], base: u64, groups: u64, max: bool) -> State {
     let best: Vec<u64> = Vec.filled(groups, NO_ROW)
     let heads: Vec<u64> = Vec.filled(groups, 0)
-    if col is .Binary(x) {
-        let c = if rows.len() == 0 { key_bytes(x, base, base + ids.len(), 8) } else { bytes_column(x) }
-        for i in 0..ids.len() {
-            let g = ids[i].to_u64()
-            // The spare group is only there for nulls.
-            if g == groups - 1 { continue }
-            let r = if rows.len() > 0 { rows[i] } else { base + i }
-            let h = head_of(c, r, c.skip)
-            if best[g] != NO_ROW && h != heads[g] && (h > heads[g]) != max { continue }
-            if beats(c, r, best[g], max) {
-                best[g] = r
-                heads[g] = h
-            }
+    for i in 0..ids.len() {
+        let g = ids[i].to_u64()
+        // The spare group is only there for nulls.
+        if g == groups - 1 { continue }
+        let r = if rows.len() > 0 { rows[i] } else { base + i }
+        let h = head_of(c, r, c.skip)
+        if best[g] != NO_ROW && h != heads[g] && (h > heads[g]) != max { continue }
+        if beats(c, r, best[g], max) {
+            best[g] = r
+            heads[g] = h
         }
     }
     State { a: [], b: move best }
@@ -824,12 +835,12 @@ priv fn bool_column(values: [u64], counts: [u64]) -> arrow.Array fails { arrow.E
     arrow.Array.Boolean(arrow.BooleanArray.from_parts(bits.finish_buffer(), nulls_of(counts, values.len()), 0, values.len())?)
 }
 
-priv fn nulls_of(counts: [u64], n: u64) -> arrow.NullBuffer {
+priv fn nulls_of(counts: [u64], n: u64) -> arrow.NullBuffer fails { arrow.Error } {
     let has_nulls = for c in counts { if c == 0 { break true } } else { false }
     if !has_nulls { return arrow.NullBuffer.none(n) }
-    let nb = arrow.NullBuilder.new()
-    for c in counts { if c > 0 { nb.append_valid() } else { nb.append_null() } }
-    nb.finish()
+    let bits: Vec<u8> = Vec.filled((n + 7) / 8, 0)
+    for i in 0..n { bits[i / 8] |= (if counts[i] > 0 { 1u8 } else { 0 }) << (i % 8).to_u8() }
+    arrow.NullBuffer.from_buffer(buffer_of(move bits), 0, n)?
 }
 
 /// Larger is better, and NaN is worst, so it only wins unopposed.

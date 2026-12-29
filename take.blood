@@ -27,8 +27,13 @@ priv fn check_rows(rows: [u64], n: u64) needs { std.tasks.Tasks } fails { arrow.
 
 /// [[take_batch]] for rows known to be in range.
 priv fn gather_batch(b: arrow.RecordBatch, rows: [u64]) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let done = std.tasks.par_map_dynamic(numbers(b.num_columns()), 1) { i =>
+        let a: Option<arrow.Array> = try gather(b.column(i), rows, false)
+        a
+    }
     let cols: Vec<arrow.Array> = Vec.with_capacity(b.num_columns())
-    for i in 0..b.num_columns() { cols.push(gather(b.column(i), rows, false)?) }
+    // A task can't pass on several kinds of error, so a failed column runs again here to raise its own.
+    for a in move done { cols.push(a ?? gather(b.column(cols.len()), rows, false)?) }
     arrow.RecordBatch.with_row_count(b.schema().to_owned(), move cols, rows.len())?
 }
 
