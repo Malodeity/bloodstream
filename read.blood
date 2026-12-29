@@ -31,7 +31,7 @@ priv fn schema_of(meta: parquet.FileMetaData) -> arrow.Schema fails { parquet.Er
 /// Read the named columns, in the order given, as one record batch per row group.
 /// An empty `columns` reads them all. Columns you don't name are never decoded.
 ///
-/// `file` holds the whole file, for example from `std.sys.Fs.read`.
+/// `file` holds the whole file, for example from `std.sys.Fs.mmap_ro_os` or `std.sys.Fs.read`.
 pub fn read_parquet(
     file: [u8],
     columns: [str],

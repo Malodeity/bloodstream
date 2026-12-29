@@ -534,10 +534,17 @@ priv struct Dealt {
     priv extra: Vec<u64>,
     priv rows: Vec<u64>,
     priv starts: Vec<u64>,
+    /// The long strings' bytes, to compare without going back to the column for each one. Split
+    /// `s` has `byte_starts[s]..byte_starts[s + 1]`. Both are empty if not [[carried]].
+    priv bytes: Vec<u8>,
+    priv byte_starts: Vec<u64>,
 }
 
+/// Whether strings are short enough that dealing out copies of them pays off.
+priv fn carried(c: BytesColumn) -> bool { c.data.len() / 64 <= c.offsets.len() / (if c.large { 8 } else { 4 }) }
+
 @overflow(wrap)
-priv fn deal_tags(tags: [u64], extra: [u64], from: u64) -> Dealt {
+priv fn deal_tags(tags: [u64], extra: [u64], check: Option<BytesColumn>, from: u64) -> Dealt {
     let n = tags.len()
     let starts: Vec<u64> = Vec.filled(SPLIT_COUNT + 1, 0)
     for i in 0..n { starts[split_of(tags[i]) + 1] += 1 }
@@ -555,7 +562,42 @@ priv fn deal_tags(tags: [u64], extra: [u64], from: u64) -> Dealt {
         rows_out[to] = from + i
         if strings { extra_out[to] = extra[i] }
     }
-    Dealt { tags: move tags_out, extra: move extra_out, rows: move rows_out, starts: move starts }
+    let bytes: Vec<u8> = []
+    let byte_starts: Vec<u64> = []
+    if check is .Some(c) {
+        if carried(c) {
+            byte_starts = Vec.filled(SPLIT_COUNT + 1, 0)
+            for i in 0..n { if extra[i] & SIGN != 0 { byte_starts[split_of(tags[i]) + 1] += extra[i] ^ SIGN } }
+            for s in 0..SPLIT_COUNT { byte_starts[s + 1] += byte_starts[s] }
+            let total = byte_starts[SPLIT_COUNT]
+            bytes = Vec.filled(total, 0)
+            let dst: [u8] = bytes.slice_mut(0, total)
+            let next = byte_starts.clone()
+            for i in 0..n {
+                if extra[i] & SIGN == 0 { continue }
+                let s = split_of(tags[i])
+                let len = extra[i] ^ SIGN
+                copy_long(c.data, start_of(c, from + i), len, mut dst, next[s])
+                next[s] += len
+            }
+        }
+    }
+    Dealt {
+        tags: move tags_out, extra: move extra_out, rows: move rows_out, starts: move starts,
+        bytes: move bytes, byte_starts: move byte_starts,
+    }
+}
+
+/// Copy `len` bytes, at least 8, from `p` of `src` to `q` of `dst`.
+@inline(always)
+@overflow(wrap)
+priv fn copy_long(src: [u8], p: u64, len: u64, mut dst: [u8], q: u64) {
+    let k: u64 = 0
+    while k + 8 < len {
+        std.bytes.store_u64_le_slice(mut dst, q + k, std.bytes.load_u64_le(src, p + k))
+        k += 8
+    }
+    std.bytes.store_u64_le_slice(mut dst, q + len - 8, std.bytes.load_u64_le(src, p + len - 8))
 }
 
 /// One split's rows from every chunk, in row order, with their codes.
@@ -585,7 +627,32 @@ priv fn number_split(dealt: [Dealt], s: u64, check: Option<BytesColumn>) -> Spli
         }
         at += to - from
     }
+    if check is .Some(c) {
+        if carried(c) {
+            let keys = encode_carried(dealt, s, tags, extra)
+            for i in 0..keys.first_row.len() { keys.first_row[i] = rows[keys.first_row[i]] }
+            return SplitKeys { keys: move keys, rows: move rows }
+        }
+    }
     SplitKeys { keys: encode_run(tags, extra, rows, 0, check, total), rows: move rows }
+}
+
+/// [[encode_run]] on a split's own copy of its strings. `first_row` counts rows of the split.
+priv fn encode_carried(dealt: [Dealt], s: u64, tags: [u64], extra: [u64]) -> Codes {
+    let data: Vec<u8> = []
+    let size: u64 = 0
+    for d in dealt { size += d.byte_starts[s + 1] - d.byte_starts[s] }
+    data.reserve_u8(size)
+    for d in dealt { data.push_bytes(d.bytes[d.byte_starts[s]..d.byte_starts[s + 1]]) }
+    let offsets: Vec<u8> = Vec.filled((tags.len() + 1) * 8, 0)
+    let ends: [u8] = offsets.slice_mut(0, (tags.len() + 1) * 8)
+    let at: u64 = 0
+    for i in 0..tags.len() {
+        if extra[i] & SIGN != 0 { at += extra[i] ^ SIGN }
+        std.bytes.store_u64_le_slice(mut ends, i * 8 + 8, at)
+    }
+    let own = BytesColumn { offsets: offsets.view_of(), data: data.view_of(), base: 0, large: true, skip: 0 }
+    encode_run(tags, extra, [], 0, .Some(own), tags.len())
 }
 
 /// Keys that first appear in chunk `k`, in row order: the split and code of each, and its row.
@@ -621,7 +688,7 @@ priv fn encode_split(t: Tags, check: Option<BytesColumn>) -> Codes needs { std.t
     let tags: [u64] = t.tags
     let n = tags.len()
     let dealt = std.tasks.par_map_dynamic(chunks(n), 1) { k =>
-        deal_tags(tags[k * CHUNK..chunk_end(k, n)], extra_of(t, k * CHUNK, chunk_end(k, n)), k * CHUNK)
+        deal_tags(tags[k * CHUNK..chunk_end(k, n)], extra_of(t, k * CHUNK, chunk_end(k, n)), check, k * CHUNK)
     }
     let parts = std.tasks.par_map_dynamic(numbers(SPLIT_COUNT), 1) { s => number_split(dealt, s, check).keys }
     let firsts: Vec<Vec<u64>> = []

@@ -26,8 +26,9 @@ fn sales_by_city(path: str) -> arrow.RecordBatch
     needs { std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, marrow.Error, marrow.parquet.Error, arrow.Error }
 {
-    let file = std.sys.Fs.read(path)?
-    let sales = marrow.concat(marrow.read_parquet(file, ["city", "amount"])?)?
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { let _ = try std.ReadMap.close(move file) }
+    let sales = marrow.concat(marrow.read_parquet(file.view_of(), ["city", "amount"])?)?
     let totals = marrow.group_by(sales, ["city"], [
         marrow.Agg { op: .Sum, column: "amount", name: "total" },
         marrow.Agg { op: .CountRows, name: "orders" },
@@ -35,6 +36,9 @@ fn sales_by_city(path: str) -> arrow.RecordBatch
     marrow.sort_batch(totals, [marrow.SortKey { column: "total", descending: true }])?
 }
 ```
+
+Mapping the file lets every core read its own part. `std.sys.Fs.read` works too, but copies the
+whole file into memory first.
 
 Provide Blood's task pool in `main`:
 
@@ -64,7 +68,7 @@ To filter rows, use `arrow.filter_batch`.
 
 - Aggregates skip nulls. Null keys form their own group in `group_by`, and never match in `join`.
 - `Sum` over integers fails with `Overflow` if the total doesn't fit in 64 bits.
-- NaN sorts above every number, and `Min` and `Max` ignore it.
+- NaN sorts above every number, and `Min` and `Max` ignore it. They return `-0.0` as `0.0`.
 
 ## Limits
 

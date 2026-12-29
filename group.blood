@@ -217,12 +217,12 @@ priv fn group_split(b: arrow.RecordBatch, key_at: [u64], plans: [Plan]) -> Group
     let dealt = std.tasks.par_map_dynamic(chunks(n), 1) { k =>
         let from = k * CHUNK
         let to = chunk_end(k, n)
-        if packing is .Some(parts) { deal_tags(pack(b, key_at, parts, 0, from, to), [], from) }
-        else if !direct { deal_tags(whole[from..to], [], from) }
+        if packing is .Some(parts) { deal_tags(pack(b, key_at, parts, 0, from, to), [], .None, from) }
+        else if !direct { deal_tags(whole[from..to], [], .None, from) }
         else if key is .Binary(x) {
             let t = string_tags(x, bytes ?? bytes_column(x), from, to)
-            deal_tags(t.tags, t.extra, from)
-        } else { deal_tags(tags_of(key, from, to), [], from) }
+            deal_tags(t.tags, t.extra, bytes, from)
+        } else { deal_tags(tags_of(key, from, to), [], .None, from) }
     }
     let parts = std.tasks.par_map_dynamic(numbers(SPLIT_COUNT), 1) { s =>
         let c = number_split(dealt, s, bytes)
