@@ -5,8 +5,6 @@ priv const SIGN: u64 = 0x8000_0000_0000_0000
 priv const NAN_ORDINAL: u64 = std.u64.MAX
 /// A code for "no such key": a null key in a join, or a left key the right side lacks.
 priv const NO_CODE: u32 = std.u32.MAX
-/// Key ranges up to this size use a plain lookup table instead of hashing.
-priv const DENSE_LIMIT: u64 = 1 << 20
 /// Rows per parallel task. A multiple of 8, so tasks never share a bitmap byte. Work is always cut
 /// here, whatever the number of cores, so float sums come out the same on every machine.
 priv const CHUNK: u64 = 1 << 16
@@ -16,6 +14,50 @@ priv fn chunks(n: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..(n + CHUNK - 1) / CHUNK { out.push(i) }
     out
+}
+
+/// `0..n`, to hand one task to each.
+priv fn numbers(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+
+/// Lay vectors end to end.
+priv fn join_parts(parts: [Vec<u64>]) -> Vec<u64> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = [0]
+    let n: u64 = 0
+    for p in parts {
+        n += p.len()
+        starts.push(n)
+    }
+    let out: Vec<u64> = Vec.filled(n, 0)
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(0, n), CHUNK) { k, mut dst =>
+        let from = k * CHUNK
+        let to = from + dst.len()
+        let p = first_above(starts, from) - 1
+        let at = from
+        while at < to {
+            let stop = if starts[p + 1] < to { starts[p + 1] } else { to }
+            if stop > at {
+                let _ = std.slice.copy_from(mut dst[at - from..stop - from], parts[p][at - starts[p]..stop - starts[p]])
+                at = stop
+            }
+            p += 1
+        }
+    }
+    out
+}
+
+/// The first position in ascending `xs` holding more than `x`, or its length.
+priv fn first_above(xs: [u64], x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] > x { hi = mid } else { lo = mid + 1 }
+    }
+    lo
 }
 
 priv fn chunk_end(k: u64, n: u64) -> u64 { if (k + 1) * CHUNK < n { (k + 1) * CHUNK } else { n } }
@@ -92,241 +134,12 @@ priv struct Codes {
     priv first_row: Vec<u64>,
 }
 
-/// Open-addressing table from a `u64` tag to a code. Each slot is a `(tag, code + 1)` pair in
-/// neighbouring words, and zero in the second word marks it free.
-priv struct TagTable {
-    priv slots: Vec<u64>,
-    priv len: u64,
-}
-
-priv fn new_table(expected: u64) -> TagTable {
-    let cap: u64 = 64
-    while cap < expected * 2 { cap *= 2 }
-    TagTable { slots: Vec.filled(cap * 2, 0), len: 0 }
-}
-
 // ponytail: fixed constants, so crafted keys can force collisions. Seed per call if inputs are hostile.
 @inline(always)
 @overflow(wrap)
 priv fn mix(x: u64) -> u64 {
     let h = (x ^ (x >> 32)) * 0x9e37_79b9_7f4a_7c15
     h ^ (h >> 29)
-}
-
-/// Double the table once it is half full.
-@overflow(wrap)
-priv fn grow_table(mut t: TagTable) {
-    let cap = t.slots.len()
-    let bigger: Vec<u64> = Vec.filled(cap * 2, 0)
-    let mask = cap - 1
-    let dst: [u64] = bigger.slice_mut(0, cap * 2)
-    for s in 0..cap / 2 {
-        if t.slots[s * 2 + 1] == 0 { continue }
-        let at = mix(t.slots[s * 2]) & mask
-        while dst[at * 2 + 1] != 0 { at = (at + 1) & mask }
-        dst[at * 2] = t.slots[s * 2]
-        dst[at * 2 + 1] = t.slots[s * 2 + 1]
-    }
-    t.slots = move bigger
-}
-
-/// Number each distinct tag. Tags must equal exactly when the keys do.
-///
-/// Each chunk numbers its own tags, then the chunks' distinct tags are numbered together. That
-/// only pays when tags repeat a lot, so if the first chunk's don't, [[encode_split]] takes over.
-priv fn encode_tags(tags: [u64]) -> Codes needs { std.tasks.Tasks } {
-    let n = tags.len()
-    if n < CHUNK * 2 { return encode_run(tags) }
-    if encode_run(tags[0..CHUNK]).first_row.len() > CHUNK / 8 { return encode_split(tags) }
-    let parts = std.tasks.par_map_dynamic(chunks(n), 1) { k => encode_run(tags[k * CHUNK..chunk_end(k, n)]) }
-    let rows: Vec<u64> = []
-    let distinct: Vec<u64> = []
-    let starts: Vec<u64> = []
-    for k in 0..parts.len() {
-        starts.push(rows.len())
-        for r in parts[k].first_row {
-            rows.push(k * CHUNK + r)
-            distinct.push(tags[k * CHUNK + r])
-        }
-    }
-    let merged = encode_run(distinct)
-    let first_row: Vec<u64> = []
-    for i in merged.first_row { first_row.push(rows[i]) }
-    Codes { codes: renumber(parts, starts, merged.codes, n), first_row: move first_row }
-}
-
-/// Turn each chunk's own codes into shared ones. Chunk `k`'s code `c` becomes `map[starts[k] + c]`.
-priv fn renumber(parts: [Codes], starts: [u64], map: [u32], n: u64) -> Vec<u32> needs { std.tasks.Tasks } {
-    let out: Vec<u32> = Vec.filled(n, NO_CODE)
-    std.tasks.par_for_chunks_mut(mut out.slice_mut(0, n), CHUNK) { k, mut dst =>
-        let codes: [u32] = parts[k].codes
-        let base = starts[k]
-        for i in 0..dst.len() { if codes[i] != NO_CODE { dst[i] = map[base + codes[i].to_u64()] } }
-    }
-    out
-}
-
-priv const SPLIT_BITS: u64 = 6
-
-/// Which of 64 groups a tag's rows go to. Uses the hash's top bits, as tables use the low ones.
-@inline(always)
-priv fn split_of(tag: u64) -> u64 { mix(tag) >> (64 - SPLIT_BITS) }
-
-/// One chunk's tags grouped by split: split `s` is `starts[s]..starts[s + 1]`.
-priv struct Split {
-    priv tags: Vec<u64>,
-    priv rows: Vec<u64>,
-    priv starts: Vec<u64>,
-}
-
-@overflow(wrap)
-priv fn split_run(tags: [u64], from: u64) -> Split {
-    let n = tags.len()
-    let starts: Vec<u64> = Vec.filled(SPLITS + 1, 0)
-    for i in 0..n { starts[split_of(tags[i]) + 1] += 1 }
-    for s in 0..SPLITS { starts[s + 1] += starts[s] }
-    let at = starts.clone()
-    let tags_out: Vec<u64> = Vec.filled(n, 0)
-    let rows_out: Vec<u64> = Vec.filled(n, 0)
-    for i in 0..n {
-        let s = split_of(tags[i])
-        let to = at[s]
-        at[s] = to + 1
-        tags_out[to] = tags[i]
-        rows_out[to] = from + i
-    }
-    Split { tags: move tags_out, rows: move rows_out, starts: move starts }
-}
-
-/// Number mostly distinct tags: deal rows out by hash, so equal tags land together, and number each
-/// split on its own with a table that fits in cache.
-@overflow(wrap)
-priv fn encode_split(tags: [u64]) -> Codes needs { std.tasks.Tasks } {
-    let n = tags.len()
-    let dealt = std.tasks.par_map_dynamic(chunks(n), 1) { k => split_run(tags[k * CHUNK..chunk_end(k, n)], k * CHUNK) }
-    let which: Vec<u64> = []
-    for s in 0..SPLITS { which.push(s) }
-    let parts = std.tasks.par_map_dynamic(which, 1) { s =>
-        let own: Vec<u64> = []
-        let rows: Vec<u64> = []
-        for d in dealt {
-            for i in d.starts[s]..d.starts[s + 1] {
-                own.push(d.tags[i])
-                rows.push(d.rows[i])
-            }
-        }
-        let c = encode_sized(own, own.len())
-        for i in 0..c.first_row.len() { c.first_row[i] = rows[c.first_row[i]] }
-        c
-    }
-    let bases: Vec<u64> = []
-    let count: u64 = 0
-    for p in parts {
-        bases.push(count)
-        count += p.first_row.len()
-    }
-    // Where each chunk's rows begin within each split.
-    let begins: Vec<Vec<u64>> = []
-    let next: Vec<u64> = Vec.filled(SPLITS, 0)
-    for d in dealt {
-        begins.push(next.clone())
-        for s in 0..SPLITS { next[s] += d.starts[s + 1] - d.starts[s] }
-    }
-    // Give every row its split's code, and list each chunk's first appearances in row order.
-    let found = std.tasks.par_map_dynamic(chunks(n), 1) { k =>
-        let at = begins[k].clone()
-        let codes: Vec<u32> = []
-        let firsts: Vec<u32> = []
-        let rows: Vec<u64> = []
-        for row in k * CHUNK..chunk_end(k, n) {
-            let s = split_of(tags[row])
-            let c = parts[s].codes[at[s]].to_u64()
-            at[s] += 1
-            codes.push((bases[s] + c).to_u32())
-            if parts[s].first_row[c] == row {
-                firsts.push((bases[s] + c).to_u32())
-                rows.push(row)
-            }
-        }
-        (codes, firsts, rows)
-    }
-    // Renumber in order of first appearance.
-    let map: Vec<u32> = Vec.filled(count, 0)
-    let first_row: Vec<u64> = Vec.with_capacity(count)
-    for f in found {
-        for i in 0..f.1.len() { map[f.1[i].to_u64()] = (first_row.len() + i).to_u32() }
-        first_row.append_copy(f.2)
-    }
-    let codes: Vec<u32> = Vec.filled(n, 0)
-    std.tasks.par_for_chunks_mut(mut codes.slice_mut(0, n), CHUNK) { k, mut dst =>
-        for i in 0..dst.len() { dst[i] = map[found[k].0[i].to_u64()] }
-    }
-    Codes { codes: move codes, first_row: move first_row }
-}
-
-/// [[encode_tags]] on one thread.
-priv fn encode_run(tags: [u64]) -> Codes { encode_sized(tags, 0) }
-
-/// [[encode_run]] with room for `expected` distinct tags from the start.
-@overflow(wrap)
-priv fn encode_sized(tags: [u64], expected: u64) -> Codes {
-    let n = tags.len()
-    let codes: Vec<u32> = Vec.filled(n, 0)
-    let out: [u32] = codes.slice_mut(0, n)
-    let first_row: Vec<u64> = []
-    let (lo, span) = tag_range(tags)
-    if span < DENSE_LIMIT && span < n * 4 + 1024 {
-        let seen: Vec<u32> = Vec.filled(span + 1, NO_CODE)
-        let table: [u32] = seen.slice_mut(0, span + 1)
-        for i in 0..n {
-            let at = tags[i] - lo
-            let c = table[at]
-            if c == NO_CODE {
-                c = first_row.len().to_u32()
-                table[at] = c
-                first_row.push(i)
-            }
-            out[i] = c
-        }
-        return Codes { codes: move codes, first_row: move first_row }
-    }
-    let t = new_table(expected)
-    for i in 0..n {
-        let tag = tags[i]
-        let mask = t.slots.len() / 2 - 1
-        let at = mix(tag) & mask
-        loop {
-            let v = t.slots[at * 2 + 1]
-            if v == 0 {
-                t.len += 1
-                t.slots[at * 2] = tag
-                t.slots[at * 2 + 1] = t.len
-                out[i] = (t.len - 1).to_u32()
-                first_row.push(i)
-                if t.len * 4 > t.slots.len() { grow_table(mut t) }
-                break
-            }
-            if t.slots[at * 2] == tag {
-                out[i] = (v - 1).to_u32()
-                break
-            }
-            at = (at + 1) & mask
-        }
-    }
-    Codes { codes: move codes, first_row: move first_row }
-}
-
-/// The smallest tag, and the distance from it to the largest.
-@overflow(wrap)
-priv fn tag_range(tags: [u64]) -> (u64, u64) {
-    let lo: u64 = std.u64.MAX
-    let hi: u64 = 0
-    for i in 0..tags.len() {
-        let t = tags[i]
-        if t < lo { lo = t }
-        if t > hi { hi = t }
-    }
-    if tags.len() == 0 { (0, 0) } else { (lo, hi - lo) }
 }
 
 /// Borrowed string or binary column with its offsets resolved.
@@ -359,6 +172,9 @@ priv fn bytes_of(c: BytesColumn, i: u64) -> [u8] from { c } {
     c.data[from..to]
 }
 
+/// A null string's tag. Real tags have a length of 0 to 7 in the top byte, or its top bit set.
+priv const NULL_TAG: u64 = 0x7f00_0000_0000_0000
+
 /// A tag for a value: the bytes themselves plus the length when short, else a hash with the top
 /// bit set. Only tags with the top bit set need the bytes compared.
 @inline(always)
@@ -366,7 +182,7 @@ priv fn bytes_of(c: BytesColumn, i: u64) -> [u8] from { c } {
 priv fn bytes_tag(c: BytesColumn, i: u64) -> u64 {
     let (from, to) = bounds_of(c, i)
     let len = to - from
-    if len > 7 { return std.hash.wyhash(c.data[from..to], 0) | SIGN }
+    if len > 7 { return hash_bytes(c.data, from, len) | SIGN }
     let word: u64 = 0
     if from + 8 <= c.data.len() {
         word = std.bytes.load_u64_le(c.data, from) & ((1u64 << (len * 8)) - 1)
@@ -376,106 +192,328 @@ priv fn bytes_tag(c: BytesColumn, i: u64) -> u64 {
     word | (len << 56)
 }
 
-/// Find `tag` in `t`, comparing bytes for hashed tags. Returns `(slot, code + 1)`, or zero for the
-/// second part when absent. `own` and `rows` locate the bytes behind each code.
+/// Hash 8 or more bytes. Up to 16 take two overlapping words, which covers most keys.
 @inline(always)
 @overflow(wrap)
-priv fn probe_bytes(t: TagTable, tag: u64, own: BytesColumn, rows: [u64], c: BytesColumn, i: u64) -> (u64, u64) {
-    let mask = t.slots.len() / 2 - 1
-    let at = mix(tag) & mask
-    loop {
-        let v = t.slots[at * 2 + 1]
-        if v == 0 { return (at, 0) }
-        if t.slots[at * 2] == tag && (tag & SIGN == 0 || bytes_of(own, rows[v - 1]).eq(bytes_of(c, i))) {
-            return (at, v)
-        }
-        at = (at + 1) & mask
-    }
+priv fn hash_bytes(d: [u8], from: u64, len: u64) -> u64 {
+    if len > 16 { return std.hash.wyhash(d[from..from + len], 0) }
+    std.hash.wymix(std.bytes.load_u64_le(d, from) ^ 0xa076_1d64_78bd_642f, std.bytes.load_u64_le(d, from + len - 8) ^ len)
 }
 
-/// The code for row `i`'s value, adding it to `t` if it's new.
+/// One tag per row of a column, and the bytes to compare when two hashed tags are equal.
+priv fn string_tags(x: arrow.BinaryArray, from: u64, to: u64) -> Vec<u64> {
+    let c = bytes_column(x)
+    let has_nulls = x.null_count() > 0
+    let out: Vec<u64> = Vec.filled(to - from, 0)
+    let dst: [u64] = out.slice_mut(0, to - from)
+    for i in 0..dst.len() {
+        dst[i] = if has_nulls && !x.is_valid(from + i) { NULL_TAG } else { bytes_tag(c, from + i) }
+    }
+    out
+}
+
+/// Whether two rows with the same tag hold the same key.
 @inline(always)
-priv fn intern(mut t: TagTable, mut first_row: Vec<u64>, c: BytesColumn, i: u64) -> u32 {
-    let tag = bytes_tag(c, i)
-    let (at, v) = probe_bytes(t, tag, c, first_row, c, i)
-    if v != 0 { return (v - 1).to_u32() }
-    t.len += 1
-    let code = (t.len - 1).to_u32()
-    t.slots[at * 2] = tag
-    t.slots[at * 2 + 1] = t.len
-    first_row.push(i)
-    if t.len * 4 > t.slots.len() { grow_table(mut t) }
-    code
+priv fn same_key(check: Option<BytesColumn>, tag: u64, a: u64, b: u64) -> bool {
+    if tag & SIGN == 0 { return true }
+    if check is .Some(c) { return bytes_of(c, a).eq(bytes_of(c, b)) }
+    true
 }
 
-/// Number the distinct values in rows `from..to`. Null rows get `NO_CODE`.
-priv fn intern_run(a: arrow.BinaryArray, from: u64, to: u64) -> (Codes, TagTable) {
-    let c = bytes_column(a)
-    let codes: Vec<u32> = Vec.filled(to - from, NO_CODE)
-    let out: [u32] = codes.slice_mut(0, to - from)
+/// Number each distinct tag on one thread. Tag `i` belongs to row `rows[i]`, or to `base + i` when
+/// `rows` is empty. `expected` is a guess at how many distinct tags there are.
+@overflow(wrap)
+priv fn encode_run(tags: [u64], rows: [u64], base: u64, check: Option<BytesColumn>, expected: u64) -> Codes {
+    let n = tags.len()
+    let codes: Vec<u32> = Vec.filled(n, 0)
+    let out: [u32] = codes.slice_mut(0, n)
     let first_row: Vec<u64> = []
-    let t = new_table(0)
-    let has_nulls = a.null_count() > 0
-    for i in from..to {
-        if has_nulls && !a.is_valid(i) { continue }
-        out[i - from] = intern(mut t, mut first_row, c, i)
-    }
-    (Codes { codes: move codes, first_row: move first_row }, move t)
-}
-
-/// Number each distinct value, in chunks as [[encode_tags]] does. Null rows get `NO_CODE`.
-priv fn encode_bytes(a: arrow.BinaryArray) -> (Codes, TagTable) needs { std.tasks.Tasks } {
-    let n = a.len()
-    if n < CHUNK * 2 { return intern_run(a, 0, n) }
-    let (sample, _) = intern_run(a, 0, CHUNK)
-    if sample.first_row.len() > CHUNK / 8 { return intern_run(a, 0, n) }
-    let parts = std.tasks.par_map_dynamic(chunks(n), 1) { k =>
-        let (codes, _) = intern_run(a, k * CHUNK, chunk_end(k, n))
-        codes
-    }
-    let c = bytes_column(a)
-    let t = new_table(0)
-    let first_row: Vec<u64> = []
-    let starts: Vec<u64> = []
-    let map: Vec<u32> = []
-    for p in parts {
-        starts.push(map.len())
-        for r in p.first_row { map.push(intern(mut t, mut first_row, c, r)) }
-    }
-    (Codes { codes: renumber(parts, starts, map, n), first_row: move first_row }, move t)
-}
-
-/// Tags that identify a column's values exactly, with nulls given a tag of their own.
-priv fn group_tags(a: arrow.Array, name: str) -> Vec<u64> needs { std.tasks.Tasks } fails { Error } {
-    if a is .Binary(x) {
-        let (c, _) = encode_bytes(x)
-        let out: Vec<u64> = Vec.filled(x.len(), 0)
-        let dst: [u64] = out.slice_mut(0, x.len())
-        for i in 0..c.codes.len() { dst[i] = c.codes[i].to_u64() }
-        // `NO_CODE` marks nulls. Close the gap so the range stays small.
-        if x.null_count() > 0 {
-            let null_tag = c.first_row.len()
-            for i in 0..dst.len() { if dst[i] == NO_CODE.to_u64() { dst[i] = null_tag } }
+    let listed = rows.len() > 0
+    let (lo, span) = tag_range(tags)
+    if check is .None && span < n * 2 + 1024 {
+        let seen: Vec<u32> = Vec.filled(span + 1, NO_CODE)
+        let table: [u32] = seen.slice_mut(0, span + 1)
+        for i in 0..n {
+            let at = tags[i] - lo
+            let c = table[at]
+            if c == NO_CODE {
+                c = first_row.len().to_u32()
+                table[at] = c
+                first_row.push(if listed { rows[i] } else { base + i })
+            }
+            out[i] = c
         }
-        return out
+        return Codes { codes: move codes, first_row: move first_row }
     }
-    let .Some(tags) = ordinals(a) else { fail .UnsupportedType { column: name.clone() } }
-    if a.null_count() == 0 { return tags }
-    let c = encode_tags(tags)
+    // Open addressing. Each slot is a tag and its code plus one; zero there marks it free.
+    let cap: u64 = 64
+    while cap < expected + expected / 2 { cap *= 2 }
+    let slots: Vec<u64> = Vec.filled(cap * 2, 0)
+    for i in 0..n {
+        let tag = tags[i]
+        let row = if listed { rows[i] } else { base + i }
+        let mask = slots.len() / 2 - 1
+        let at = mix(tag) & mask
+        loop {
+            let v = slots[at * 2 + 1]
+            if v == 0 {
+                slots[at * 2] = tag
+                slots[at * 2 + 1] = first_row.len() + 1
+                out[i] = first_row.len().to_u32()
+                first_row.push(row)
+                if first_row.len() * 8 > slots.len() * 3 { slots = grown(slots) }
+                break
+            }
+            if slots[at * 2] == tag && same_key(check, tag, first_row[v - 1], row) {
+                out[i] = (v - 1).to_u32()
+                break
+            }
+            at = (at + 1) & mask
+        }
+    }
+    Codes { codes: move codes, first_row: move first_row }
+}
+
+/// A table with twice the room.
+@overflow(wrap)
+priv fn grown(slots: [u64]) -> Vec<u64> {
+    let bigger: Vec<u64> = Vec.filled(slots.len() * 2, 0)
+    let mask = slots.len() - 1
+    for s in 0..slots.len() / 2 {
+        if slots[s * 2 + 1] == 0 { continue }
+        let at = mix(slots[s * 2]) & mask
+        while bigger[at * 2 + 1] != 0 { at = (at + 1) & mask }
+        bigger[at * 2] = slots[s * 2]
+        bigger[at * 2 + 1] = slots[s * 2 + 1]
+    }
+    bigger
+}
+
+/// The smallest tag, and the distance from it to the largest.
+@overflow(wrap)
+priv fn tag_range(tags: [u64]) -> (u64, u64) {
+    let lo: u64 = std.u64.MAX
+    let hi: u64 = 0
+    for i in 0..tags.len() {
+        let t = tags[i]
+        lo = if t < lo { t } else { lo }
+        hi = if t > hi { t } else { hi }
+    }
+    if tags.len() == 0 { (0, 0) } else { (lo, hi - lo) }
+}
+
+/// Whether the first chunk's keys are too varied for each chunk to number its own.
+priv fn is_varied(distinct: u64) -> bool { distinct > CHUNK / 8 }
+
+/// Number each distinct tag.
+///
+/// Each chunk numbers its own tags, then the chunks' distinct tags are numbered together. That
+/// only pays when tags repeat a lot, so if the first chunk's don't, [[split_keys]] takes over.
+priv fn encode(tags: [u64], check: Option<BytesColumn>) -> Codes needs { std.tasks.Tasks } {
+    let n = tags.len()
+    if n < CHUNK * 2 { return encode_run(tags, [], 0, check, 0) }
+    if is_varied(encode_run(tags[0..CHUNK], [], 0, check, 0).first_row.len()) { return encode_split(tags, check) }
+    let parts = std.tasks.par_map_dynamic(chunks(n), 1) { k =>
+        encode_run(tags[k * CHUNK..chunk_end(k, n)], [], k * CHUNK, check, 0)
+    }
+    let rows: Vec<u64> = []
+    let distinct: Vec<u64> = []
+    let starts: Vec<u64> = []
+    for p in parts {
+        starts.push(rows.len())
+        for r in p.first_row {
+            rows.push(r)
+            distinct.push(tags[r])
+        }
+    }
+    let merged = encode_run(distinct, rows, 0, check, 0)
+    let codes: Vec<u32> = Vec.filled(n, 0)
+    std.tasks.par_for_chunks_mut(mut codes.slice_mut(0, n), CHUNK) { k, mut dst =>
+        let own: [u32] = parts[k].codes
+        let map: [u32] = merged.codes[starts[k]..starts[k] + parts[k].first_row.len()]
+        for i in 0..dst.len() { dst[i] = map[own[i].to_u64()] }
+    }
+    Codes { codes: move codes, first_row: merged.first_row.clone() }
+}
+
+priv const SPLIT_BITS: u64 = 8
+priv const SPLIT_COUNT: u64 = 1 << SPLIT_BITS
+
+/// Which split a tag's rows go to. Uses the hash's top bits, as tables use the low ones.
+@inline(always)
+priv fn split_of(tag: u64) -> u64 { mix(tag) >> (64 - SPLIT_BITS) }
+
+/// One chunk's tags grouped by split: split `s` is `starts[s]..starts[s + 1]`.
+priv struct Dealt {
+    priv tags: Vec<u64>,
+    priv rows: Vec<u64>,
+    priv starts: Vec<u64>,
+}
+
+@overflow(wrap)
+priv fn deal_tags(tags: [u64], from: u64) -> Dealt {
+    let n = tags.len()
+    let starts: Vec<u64> = Vec.filled(SPLIT_COUNT + 1, 0)
+    for i in 0..n { starts[split_of(tags[i]) + 1] += 1 }
+    for s in 0..SPLIT_COUNT { starts[s + 1] += starts[s] }
+    let at = starts.clone()
+    let tags_out: Vec<u64> = Vec.filled(n, 0)
+    let rows_out: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n {
+        let s = split_of(tags[i])
+        let to = at[s]
+        at[s] = to + 1
+        tags_out[to] = tags[i]
+        rows_out[to] = from + i
+    }
+    Dealt { tags: move tags_out, rows: move rows_out, starts: move starts }
+}
+
+/// One split's rows from every chunk, in row order, with their codes.
+priv struct SplitKeys {
+    priv keys: Codes,
+    priv rows: Vec<u64>,
+}
+
+priv fn number_split(dealt: [Dealt], s: u64, check: Option<BytesColumn>) -> SplitKeys {
+    let total: u64 = 0
+    for d in dealt { total += d.starts[s + 1] - d.starts[s] }
+    let tags: Vec<u64> = Vec.filled(total, 0)
+    let rows: Vec<u64> = Vec.filled(total, 0)
+    let at: u64 = 0
+    for d in dealt {
+        let from = d.starts[s]
+        let to = d.starts[s + 1]
+        let tags_part: [u64] = tags.slice_mut(at, at + to - from)
+        let _ = tags_part.copy_from(d.tags[from..to])
+        let rows_part: [u64] = rows.slice_mut(at, at + to - from)
+        let _ = rows_part.copy_from(d.rows[from..to])
+        at += to - from
+    }
+    SplitKeys { keys: encode_run(tags, rows, 0, check, total), rows: move rows }
+}
+
+/// Keys that first appear in chunk `k`, in row order: the split and code of each, and its row.
+/// `firsts[s]` holds split `s`'s first rows, ascending.
+priv fn first_seen(firsts: [Vec<u64>], k: u64) -> (Vec<u64>, Vec<u64>) {
+    let from = k * CHUNK
+    let window: Vec<u64> = Vec.filled(CHUNK, 0)
+    let count: u64 = 0
+    for s in 0..firsts.len() {
+        let own: [u64] = firsts[s]
+        let c = if from == 0 { 0 } else { first_above(own, from - 1) }
+        while c < own.len() && own[c] < from + CHUNK {
+            window[own[c] - from] = (s << 32) + c + 1
+            count += 1
+            c += 1
+        }
+    }
+    let keys: Vec<u64> = Vec.with_capacity(count)
+    let rows: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..CHUNK {
+        if window[i] != 0 {
+            keys.push(window[i] - 1)
+            rows.push(from + i)
+        }
+    }
+    (move keys, move rows)
+}
+
+/// Number mostly distinct tags: deal rows out by hash, so equal tags land together, and number each
+/// split on its own with a table that fits in cache.
+@overflow(wrap)
+priv fn encode_split(tags: [u64], check: Option<BytesColumn>) -> Codes needs { std.tasks.Tasks } {
+    let n = tags.len()
+    let dealt = std.tasks.par_map_dynamic(chunks(n), 1) { k => deal_tags(tags[k * CHUNK..chunk_end(k, n)], k * CHUNK) }
+    let parts = std.tasks.par_map_dynamic(numbers(SPLIT_COUNT), 1) { s => number_split(dealt, s, check).keys }
+    let firsts: Vec<Vec<u64>> = []
+    let bases: Vec<u64> = []
+    let count: u64 = 0
+    for p in parts {
+        bases.push(count)
+        count += p.first_row.len()
+        firsts.push(p.first_row.clone())
+    }
+    let seen = std.tasks.par_map_dynamic(chunks(n), 1) { k => first_seen(firsts, k) }
+    let map: Vec<u32> = Vec.filled(count, 0)
+    let first_row: Vec<u64> = Vec.with_capacity(count)
+    for f in seen {
+        for i in 0..f.0.len() { map[bases[f.0[i] >> 32] + (f.0[i] & 0xffff_ffff)] = (first_row.len() + i).to_u32() }
+        first_row.append_copy(f.1)
+    }
+    // Where each chunk's rows begin within each split.
+    let begins: Vec<Vec<u64>> = []
+    let next: Vec<u64> = Vec.filled(SPLIT_COUNT, 0)
+    for d in dealt {
+        begins.push(next.clone())
+        for s in 0..SPLIT_COUNT { next[s] += d.starts[s + 1] - d.starts[s] }
+    }
+    let codes: Vec<u32> = Vec.filled(n, 0)
+    std.tasks.par_for_chunks_mut(mut codes.slice_mut(0, n), CHUNK) { k, mut dst =>
+        let at = begins[k].clone()
+        for i in 0..dst.len() {
+            let s = split_of(tags[k * CHUNK + i])
+            dst[i] = map[bases[s] + parts[s].codes[at[s]].to_u64()]
+            at[s] += 1
+        }
+    }
+    Codes { codes: move codes, first_row: move first_row }
+}
+
+/// Number a string column's values. Nulls get a code like any other value.
+priv fn encode_strings(x: arrow.BinaryArray) -> Codes needs { std.tasks.Tasks } { encode(all_string_tags(x), .Some(bytes_column(x))) }
+
+priv fn all_string_tags(x: arrow.BinaryArray) -> Vec<u64> needs { std.tasks.Tasks } {
+    let n = x.len()
+    join_parts(std.tasks.par_map_dynamic(chunks(n), 1) { k => string_tags(x, k * CHUNK, chunk_end(k, n)) })
+}
+
+/// Tags for rows `from..to` of a key column that are equal exactly when the keys are, nulls
+/// included. They only mean something next to each other. `None` for unsupported types.
+priv fn exact_tags(a: arrow.Array, from: u64, to: u64) -> Option<Vec<u64>> {
+    let n = to - from
+    if a is .Binary(x) { return .Some(widen(encode_run(string_tags(x, from, to), [], from, .Some(bytes_column(x)), 0).codes)) }
+    let tags: Vec<u64> = Vec.filled(n, 0)
+    match a {
+        .Boolean(x) => { for i in 0..n { tags[i] = if x.value(from + i) { 1 } else { 0 } } }
+        .Primitive(x) => {
+            let w = x.byte_width()
+            if w > 8 { return .None }
+            fill_ordinals(x.data_type(), w, x.raw_values()[from * w..to * w], mut tags.slice_mut(0, n))
+        }
+        _ => return .None,
+    }
+    if a.null_count() == 0 { return .Some(move tags) }
+    let c = encode_run(tags, [], 0, .None, 0)
+    for i in 0..n { tags[i] = if a.is_valid(from + i) { c.codes[i].to_u64() } else { c.first_row.len() } }
+    .Some(move tags)
+}
+
+priv fn widen(codes: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(codes.len(), 0)
+    for i in 0..codes.len() { out[i] = codes[i].to_u64() }
+    out
+}
+
+/// Number the distinct rows of the columns `at`, treating null as a value.
+priv fn encode_rows(b: arrow.RecordBatch, at: [u64]) -> Option<Codes> needs { std.tasks.Tasks } {
+    let acc = encode_column(b.column(at[0]))?
+    for k in 1..at.len() {
+        let next = encode_column(b.column(at[k]))?
+        acc = encode(pair_tags(acc.codes, next.codes, next.first_row.len()), .None)
+    }
+    .Some(move acc)
+}
+
+priv fn encode_column(a: arrow.Array) -> Option<Codes> needs { std.tasks.Tasks } {
+    if a is .Binary(x) { return .Some(encode_strings(x)) }
+    let tags = ordinals(a)?
+    let c = encode(tags, .None)
+    if a.null_count() == 0 { return .Some(move c) }
+    // Nulls share a code with whatever value is stored under them, so number again without that.
     let null_tag = c.first_row.len()
     for i in 0..tags.len() { tags[i] = if a.is_valid(i) { c.codes[i].to_u64() } else { null_tag } }
-    tags
-}
-
-/// Number the distinct rows of `cols`, treating null as a value.
-priv fn encode_rows(b: arrow.RecordBatch, cols: [u64]) -> Codes needs { std.tasks.Tasks } fails { Error, arrow.Error } {
-    if b.num_rows() >= NO_CODE.to_u64() { fail arrow.Error.SizeLimit }
-    let acc = encode_tags(group_tags(b.column(cols[0]), b.schema().fields[cols[0]].name)?)
-    for k in 1..cols.len() {
-        let next = encode_tags(group_tags(b.column(cols[k]), b.schema().fields[cols[k]].name)?)
-        acc = encode_tags(pair_tags(acc.codes, next.codes, next.first_row.len()))
-    }
-    acc
+    .Some(encode(tags, .None))
 }
 
 /// One tag per pair of codes. Both codes are below 2^32, so this can't overflow.
@@ -495,11 +533,16 @@ priv struct JoinCodes {
 
 priv fn join_column(l: arrow.Array, r: arrow.Array, name: str) -> JoinCodes needs { std.tasks.Tasks } fails { Error } {
     if r is .Binary(rx) {
-        if l is .Binary(lx) { return join_bytes(lx, rx) }
+        if l is .Binary(lx) {
+            return join_tags(
+                all_string_tags(lx), valid_flags(l), .Some(bytes_column(lx)),
+                all_string_tags(rx), valid_flags(r), .Some(bytes_column(rx)),
+            )
+        }
     }
     let .Some(lt) = ordinals(l) else { fail .UnsupportedType { column: name.clone() } }
     let .Some(rt) = ordinals(r) else { fail .UnsupportedType { column: name.clone() } }
-    join_tags(lt, valid_flags(l), rt, valid_flags(r))
+    join_tags(lt, valid_flags(l), .None, rt, valid_flags(r), .None)
 }
 
 /// Which rows are valid, or empty when all are.
@@ -518,15 +561,20 @@ priv fn look_up_dense(table: [u32], lo: u64, tags: [u64], mut dst: [u32]) {
     }
 }
 
+/// Look up the tags of rows from `base` on. `own` and `first_row` locate the bytes behind each code.
 @overflow(wrap)
-priv fn look_up_hashed(slots: [u64], tags: [u64], mut dst: [u32]) {
+priv fn look_up_hashed(
+    slots: [u64], own: Option<BytesColumn>, first_row: [u64],
+    tags: [u64], check: Option<BytesColumn>, base: u64, mut dst: [u32],
+) {
     let mask = slots.len() / 2 - 1
     for i in 0..dst.len() {
         let tag = tags[i]
         let at = mix(tag) & mask
         while slots[at * 2 + 1] != 0 {
-            if slots[at * 2] == tag {
-                dst[i] = (slots[at * 2 + 1] - 1).to_u32()
+            let code = slots[at * 2 + 1] - 1
+            if slots[at * 2] == tag && same_across(own, first_row[code], check, base + i, tag) {
+                dst[i] = code.to_u32()
                 break
             }
             at = (at + 1) & mask
@@ -534,32 +582,44 @@ priv fn look_up_hashed(slots: [u64], tags: [u64], mut dst: [u32]) {
     }
 }
 
+/// [[same_key]] for rows of two columns.
+@inline(always)
+priv fn same_across(a: Option<BytesColumn>, i: u64, b: Option<BytesColumn>, j: u64, tag: u64) -> bool {
+    if tag & SIGN == 0 { return true }
+    if a is .Some(x) { if b is .Some(y) { return bytes_of(x, i).eq(bytes_of(y, j)) } }
+    true
+}
+
 /// Number the right side's tags, then look the left side's up.
 @overflow(wrap)
-priv fn join_tags(left: [u64], left_ok: [bool], right: [u64], right_ok: [bool]) -> JoinCodes needs { std.tasks.Tasks } {
-    let r = encode_tags(right)
+priv fn join_tags(
+    left: [u64], left_ok: [bool], left_bytes: Option<BytesColumn>,
+    right: [u64], right_ok: [bool], right_bytes: Option<BytesColumn>,
+) -> JoinCodes needs { std.tasks.Tasks } {
+    let r = encode(right, right_bytes)
     let count = r.first_row.len()
     let codes: Vec<u32> = Vec.filled(left.len(), NO_CODE)
     let (lo, span) = tag_range(right)
-    if right.len() > 0 && span < DENSE_LIMIT {
+    if right.len() > 0 && right_bytes is .None && span < right.len() * 8 + CHUNK {
         let lookup: Vec<u32> = Vec.filled(span + 1, NO_CODE)
         for c in 0..count { lookup[right[r.first_row[c]] - lo] = c.to_u32() }
-        let table: [u32] = lookup.slice_mut(0, span + 1)
+        let table: [u32] = lookup
         std.tasks.par_for_chunks_mut(mut codes.slice_mut(0, left.len()), CHUNK) { k, mut dst =>
             look_up_dense(table, lo, left[k * CHUNK..k * CHUNK + dst.len()], mut dst)
         }
     } else if right.len() > 0 {
-        let t = new_table(count)
-        let mask = t.slots.len() / 2 - 1
+        let cap: u64 = 64
+        while cap < count * 2 { cap *= 2 }
+        let slots: Vec<u64> = Vec.filled(cap * 2, 0)
         for c in 0..count {
             let tag = right[r.first_row[c]]
-            let at = mix(tag) & mask
-            while t.slots[at * 2 + 1] != 0 { at = (at + 1) & mask }
-            t.slots[at * 2] = tag
-            t.slots[at * 2 + 1] = c + 1
+            let at = mix(tag) & (cap - 1)
+            while slots[at * 2 + 1] != 0 { at = (at + 1) & (cap - 1) }
+            slots[at * 2] = tag
+            slots[at * 2 + 1] = c + 1
         }
         std.tasks.par_for_chunks_mut(mut codes.slice_mut(0, left.len()), CHUNK) { k, mut dst =>
-            look_up_hashed(t.slots, left[k * CHUNK..k * CHUNK + dst.len()], mut dst)
+            look_up_hashed(slots, right_bytes, r.first_row, left[k * CHUNK..k * CHUNK + dst.len()], left_bytes, k * CHUNK, mut dst)
         }
     }
     for i in 0..left_ok.len() { if !left_ok[i] { codes[i] = NO_CODE } }
@@ -568,29 +628,11 @@ priv fn join_tags(left: [u64], left_ok: [bool], right: [u64], right_ok: [bool]) 
     JoinCodes { left: move codes, right: move rc, count }
 }
 
-priv fn join_bytes(l: arrow.BinaryArray, r: arrow.BinaryArray) -> JoinCodes needs { std.tasks.Tasks } {
-    let (rc, t) = encode_bytes(r)
-    let lc = bytes_column(l)
-    let own = bytes_column(r)
-    let codes: Vec<u32> = Vec.filled(l.len(), NO_CODE)
-    let has_nulls = l.null_count() > 0
-    std.tasks.par_for_chunks_mut(mut codes.slice_mut(0, l.len()), CHUNK) { k, mut dst =>
-        for j in 0..dst.len() {
-            let i = k * CHUNK + j
-            if has_nulls && !l.is_valid(i) { continue }
-            let (_, v) = probe_bytes(t, bytes_tag(lc, i), own, rc.first_row, lc, i)
-            if v != 0 { dst[j] = (v - 1).to_u32() }
-        }
-    }
-    let count = rc.first_row.len()
-    JoinCodes { left: move codes, right: rc.codes.clone(), count }
-}
-
 /// Combine two key columns' codes into one numbering.
 priv fn join_pair(a: JoinCodes, b: JoinCodes) -> JoinCodes needs { std.tasks.Tasks } {
     join_tags(
-        pair_tags(a.left, b.left, b.count + 1), both_present(a.left, b.left),
-        pair_tags(a.right, b.right, b.count + 1), both_present(a.right, b.right),
+        pair_tags(a.left, b.left, b.count + 1), both_present(a.left, b.left), .None,
+        pair_tags(a.right, b.right, b.count + 1), both_present(a.right, b.right), .None,
     )
 }
 

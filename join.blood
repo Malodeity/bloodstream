@@ -39,9 +39,7 @@ pub fn join(
     let fields: Vec<arrow.Field> = []
     let cols: Vec<arrow.Array> = []
     if m.in_order {
-        let which: Vec<u64> = []
-        for i in 0..left.num_columns() { which.push(i) }
-        let copies = std.tasks.par_map_dynamic(which, 1) { i => try left.column(i).slice(0, left.num_rows()) }
+        let copies = std.tasks.par_map_dynamic(numbers(left.num_columns()), 1) { i => try left.column(i).slice(0, left.num_rows()) }
         for c in move copies { cols.push(c?) }
     } else {
         for i in 0..left.num_columns() { cols.push(gather(left.column(i), m.left)?) }
@@ -106,13 +104,14 @@ priv fn match_rows(keys: JoinCodes, kind: JoinKind) -> Matches needs { std.tasks
         }
     }
     let parts = std.tasks.par_map_dynamic(chunks(n), 1) { k => match_run(codes, k * CHUNK, chunk_end(k, n), start, rows, kind) }
-    let left: Vec<u64> = []
-    let right: Vec<u64> = []
-    for p in parts {
-        left.append_copy(p.left)
-        right.append_copy(p.right)
+    let left: Vec<Vec<u64>> = []
+    let right: Vec<Vec<u64>> = []
+    for p in move parts {
+        let Matches { left: l, right: r, .. } = p
+        left.push(move l)
+        right.push(move r)
     }
-    Matches { left: move left, right: move right, in_order: false }
+    Matches { left: join_parts(left), right: join_parts(right), in_order: false }
 }
 
 @overflow(wrap)

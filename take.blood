@@ -37,18 +37,9 @@ priv fn gather(a: arrow.Array, rows: [u64]) -> arrow.Array needs { std.tasks.Tas
             )?)
         }
         .Binary(x) => {
-            let parts = std.tasks.par_map_dynamic(chunks(n), 1) { k => gather_strings(x, rows[k * CHUNK..chunk_end(k, n)]) }
-            let total: u64 = 0
-            for p in parts { total += p.data.len() }
-            let data: Vec<u8> = Vec.with_capacity(total)
-            let offsets = BinaryOffsets.new(x.is_large(), n)
-            for p in parts {
-                let base = data.len()
-                for e in p.ends { offsets.push(base + e)? }
-                data.push_bytes(p.data)
-            }
+            let (offsets, data) = gather_strings(x, rows)?
             arrow.Array.Binary(arrow.BinaryArray.from_parts(
-                binary_kind(x), buffer_of(move offsets.bytes), buffer_of(move data), move nulls, 0, n,
+                binary_kind(x), buffer_of(move offsets), buffer_of(move data), move nulls, 0, n,
             )?)
         }
         _ => fail Error.UnsupportedType { column: "" },
@@ -106,44 +97,80 @@ priv fn gather_fixed_run(src: [u8], width: u64, rows: [u64], mut dst: [u8]) {
     }
 }
 
-/// Values laid end to end, and where each one ends.
-priv struct Strings {
-    priv data: Vec<u8>,
-    priv ends: Vec<u64>,
+priv const BLOCK: u64 = 1 << 20
+
+/// Where `r`'s bytes are. Nulls may cover bytes, but count as empty.
+@inline(always)
+priv fn span_of(x: arrow.BinaryArray, col: BytesColumn, has_nulls: bool, r: u64) -> (u64, u64) {
+    if r == NO_ROW || (has_nulls && !x.is_valid(r)) { (0, 0) } else { bounds_of(col, r) }
 }
 
-/// Collect the values of `rows`. Short values are copied as whole words where there is room.
+/// The offsets and bytes for the gathered rows.
 @overflow(wrap)
-priv fn gather_strings(x: arrow.BinaryArray, rows: [u64]) -> Strings {
+priv fn gather_strings(x: arrow.BinaryArray, rows: [u64]) -> (Vec<u8>, Vec<u8>) needs { std.tasks.Tasks } fails { arrow.Error } {
+    let n = rows.len()
     let col = bytes_column(x)
-    // Nulls may cover bytes, so they are written as empty.
-    let skip_nulls = x.null_count() > 0
-    let ends: Vec<u64> = Vec.filled(rows.len(), 0)
+    let has_nulls = x.null_count() > 0
+    let sizes = std.tasks.par_map_dynamic(chunks(n), 1) { k =>
+        let size: u64 = 0
+        for i in k * CHUNK..chunk_end(k, n) {
+            let (from, to) = span_of(x, col, has_nulls, rows[i])
+            size += to - from
+        }
+        size
+    }
+    let starts: Vec<u64> = []
     let total: u64 = 0
-    for i in 0..rows.len() {
-        let r = rows[i]
-        if r != NO_ROW && !(skip_nulls && !x.is_valid(r)) {
-            let (from, to) = bounds_of(col, r)
-            total += to - from
-        }
-        ends[i] = total
+    for s in sizes {
+        starts.push(total)
+        total += s
     }
+    if !col.large && total > std.i32.MAX.to_u64() { fail arrow.Error.IntegerOverflow }
+
+    let w: u64 = if col.large { 8 } else { 4 }
+    let offsets: Vec<u8> = Vec.filled((n + 1) * w, 0)
+    std.tasks.par_for_chunks_mut(mut offsets.slice_mut(w, (n + 1) * w), CHUNK * w) { k, mut dst =>
+        let end = starts[k]
+        for i in 0..dst.len() / w {
+            let (from, to) = span_of(x, col, has_nulls, rows[k * CHUNK + i])
+            end += to - from
+            if w == 8 { std.bytes.store_u64_le_slice(mut dst, i * 8, end) } else { std.bytes.store_u32_le_slice(mut dst, i * 4, end.to_u32()) }
+        }
+    }
+
+    // Fill the bytes in equal blocks. A value on a block's edge is copied in part by each side.
+    let out = BytesColumn { offsets, data: [], base: 0, large: col.large }
     let data: Vec<u8> = Vec.filled(total, 0)
-    let dst: [u8] = data.slice_mut(0, total)
-    let at: u64 = 0
-    for i in 0..rows.len() {
-        let len = ends[i] - at
-        if len == 0 { continue }
-        let (from, _) = bounds_of(col, rows[i])
-        if len <= 16 && from + 16 <= col.data.len() && at + 16 <= total {
-            std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(col.data, from))
-            std.bytes.store_u64_le_slice(mut dst, at + 8, std.bytes.load_u64_le(col.data, from + 8))
-        } else {
-            for k in 0..len { dst[at + k] = col.data[from + k] }
+    std.tasks.par_for_chunks_mut(mut data.slice_mut(0, total), BLOCK) { k, mut dst =>
+        let start = k * BLOCK
+        // The last row that begins at or before this block.
+        let lo: u64 = 0
+        let hi = n
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if bounds_of(out, mid).0 <= start { lo = mid } else { hi = mid }
         }
-        at += len
+        let i = lo
+        let at: u64 = 0
+        while at < dst.len() {
+            let (from, to) = bounds_of(out, i)
+            let r = rows[i]
+            i += 1
+            if to <= start + at { continue }
+            let skip = start + at - from
+            let src = bounds_of(col, r).0 + skip
+            let len = if to - start < dst.len() { to - start - at } else { dst.len() - at }
+            // Short values are copied as whole words where there is room.
+            if len <= 16 && src + 16 <= col.data.len() && at + 16 <= dst.len() {
+                std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(col.data, src))
+                std.bytes.store_u64_le_slice(mut dst, at + 8, std.bytes.load_u64_le(col.data, src + 8))
+            } else {
+                let _ = std.slice.copy_bytes(mut dst[at..at + len], col.data[src..src + len])
+            }
+            at += len
+        }
     }
-    Strings { data: move data, ends: move ends }
+    (move offsets, move data)
 }
 
 /// Join batches with the same columns into one.
@@ -161,9 +188,7 @@ pub fn concat(batches: [arrow.RecordBatch]) -> arrow.RecordBatch needs { std.tas
         rows += b.num_rows()
     }
     let cols: Vec<arrow.Array> = []
-    let which: Vec<u64> = []
-    for c in 0..schema.num_fields() { which.push(c) }
-    let done = std.tasks.par_map_dynamic(which, 1) { c =>
+    let done = std.tasks.par_map_dynamic(numbers(schema.num_fields()), 1) { c =>
         let a: Option<arrow.Array> = try concat_column(batches, c, rows)
         a
     }
@@ -239,28 +264,6 @@ priv fn shift_ends(col: BytesColumn, n: u64, from: u64, to: u64, mut dst: [u8]) 
         for i in 0..n { std.bytes.store_u64_le_slice(mut dst, i * 8, bounds_of(col, i).1 - from + to) }
     } else {
         for i in 0..n { std.bytes.store_u32_le_slice(mut dst, i * 4, (bounds_of(col, i).1 - from + to).to_u32()) }
-    }
-}
-
-/// Little-endian `i32` or `i64` end offsets, starting at zero.
-priv struct BinaryOffsets {
-    priv bytes: Vec<u8>,
-    priv large: bool,
-}
-
-priv fn BinaryOffsets.new(large: bool, n: u64) -> BinaryOffsets {
-    let bytes: Vec<u8> = Vec.with_capacity((n + 1) * if large { 8 } else { 4 })
-    if large { bytes.push_u64_le(0) } else { bytes.push_u32_le(0) }
-    BinaryOffsets { bytes: move bytes, large }
-}
-
-@inline(always)
-priv fn BinaryOffsets.push(mut o: BinaryOffsets, end: u64) fails { arrow.Error } {
-    if o.large {
-        o.bytes.push_u64_le(end)
-    } else {
-        if end > 2_147_483_647 { fail .IntegerOverflow }
-        o.bytes.push_u32_le(end.to_u32())
     }
 }
 
