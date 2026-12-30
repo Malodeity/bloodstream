@@ -108,6 +108,31 @@ Without a `sort`, rows can come in any order once groups or joins spill.
 bloodstream.write_to(top, "top.parquet", .Parquet(bloodstream.WriteOptions {}))?
 ```
 
+## Two versions
+
+Both have the same functions and give the same answers. They only differ in how they unpack Snappy, which most
+Parquet files use.
+
+| | `main` | `with-c` |
+|---|---|---|
+| Written in | Blood only | Blood, and one C file |
+| Good for | Nearly everyone | Lots of varied text in Snappy files |
+| Also needs | Nothing | `--allow-ffi`, a C compiler, and `bloodstream.parquet.Fast` in `needs` and `provide` |
+
+Why: Blood's own Snappy unpacker is quick, but on varied text Google's method is quicker. It finds the next
+instruction before it finishes the current copy, with fewer branches for the processor to guess wrong. `with-c` has
+that loop, rewritten from Google's C++ in C. On one core of an M1 Pro it unpacked a column of long text at
+3.8 GB/s against 2.6. On regular data Blood's is the faster one: 2.4 GB/s against 1.6 for a column of ids. For
+whole queries, that made `with-c` 1 to 12% faster in four that use text, and 9% slower at reading plain columns.
+
+```sh
+blood pkg add github:OWNER/bloodstream --branch with-c --caps=Fs,Scheduler --allow-ffi
+```
+
+```blood
+provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bloodstream.parquet.Fast } { .. }
+```
+
 ## Rules worth knowing
 
 - Aggregates skip nulls. Null keys form their own group in `group_by`, and never match in `join`.
@@ -161,4 +186,5 @@ The scripts need `blood` on the `PATH`, and Python with `duckdb`, `numpy` and `p
 MIT, see [LICENSE](LICENSE).
 
 The files in `parquet/`, except `column.blood`, are adapted from Blood's `parquet` package. See
-[LICENSE-BLOOD](LICENSE-BLOOD) (MIT, Copyright (c) 2026 Anomaly).
+[LICENSE-BLOOD](LICENSE-BLOOD) (MIT, Copyright (c) 2026 Anomaly). On `with-c`, `unsnap/unsnap.c` is adapted from
+Google's Snappy, under the BSD licence in `unsnap/COPYING`.
