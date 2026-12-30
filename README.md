@@ -104,5 +104,7 @@ std.sys.Fs.write_atomic("top.parquet", bloodstream.write_parquet(top)?)?
 
 ## Licence
 
+MIT, see [LICENSE](LICENSE).
+
 The files in `parquet/`, except `column.blood`, are adapted from Blood's `parquet` package. See
 [LICENSE-BLOOD](LICENSE-BLOOD) (MIT, Copyright (c) 2026 Anomaly).
