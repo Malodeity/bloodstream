@@ -70,9 +70,7 @@ pub fn query_each(
         }
     }
 
-    let (pid, nonce) = std.sys.Fs.temp_seed("bloodstream")
-    let dir = "${temp_base(options.temp_dir)}/bloodstream-${pid}-${nonce}"
-    std.sys.Fs.create_dir_mode(dir, 448)?
+    let dir = temp_folder(options)?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
 
     let st = Stage { share, dir: dir.clone(), expected: total, joins: [], key_at: [], plans: [], outputs: [] }
@@ -136,6 +134,14 @@ pub fn query_each(
     for i in 0..sides.len() { finish_join(mut st, q, options.joins, i, each)? }
     if grouped { finish_totals(mut st, q, joined, each)? }
     finish_rows(mut st, q, if grouped { group_by(joined, q.group, q.aggs)? } else { move joined }, each)?
+}
+
+/// Make a folder of our own for temporary files. Whoever asks removes it.
+priv fn temp_folder(options: StreamOptions) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("bloodstream")
+    let dir = "${temp_base(options.temp_dir)}/bloodstream-${pid}-${nonce}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    dir
 }
 
 priv fn temp_base(dir: str) -> str {

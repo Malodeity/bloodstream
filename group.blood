@@ -50,7 +50,7 @@ pub fn group_by(
 
 priv fn group_all(b: arrow.RecordBatch, key_at: [u64], plans: [Plan]) -> Grouped needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     let large = key_at.len() > 0 && b.num_rows() >= CHUNK * 2
-    if large && too_varied(b, key_at) { return group_split(b, key_at, plans)? }
+    if large && distinct_at_first(b, key_at) > GLANCE / 8 * 7 { return group_split(b, key_at, plans)? }
     let first = group_chunk(b, key_at, plans, 0)
     if large && is_varied(first.0.len()) { return group_split(b, key_at, plans)? }
     merge_parts(b, key_at, plans, group_chunks(b, key_at, plans, move first))?
@@ -288,17 +288,75 @@ priv fn group_piece(
 ) -> Grouped needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     if force { return group_all(b, key_at, plans)? }
     let none = Grouped { groups: 0, first_row: [], states: [] }
-    if too_varied(b, key_at) { return none }
+    let glance = distinct_at_first(b, key_at)
+    // With few groups a piece, matching those up costs next to nothing.
+    if glance > GLANCE / 16 {
+        if group_by_table(b, key_at, plans) is .Some((first_row, states)) { return Grouped { groups: first_row.len(), first_row, states } }
+    }
+    if glance > GLANCE / 8 * 7 { return none }
     let first = group_chunk(b, key_at, plans, 0)
     // Even thousands of groups a piece leave far less to merge.
     if first.0.len() > CHUNK / 4 { return none }
     merge_parts(b, key_at, plans, group_chunks(b, key_at, plans, move first))?
 }
 
-/// Whether a glance at the first keys already shows that hardly any repeat.
-priv fn too_varied(b: arrow.RecordBatch, key_at: [u64]) -> bool {
-    let n = CHUNK / 8
-    b.num_rows() >= CHUNK / 2 && number_rows(b, key_at, 0, n).first_row.len() > n / 8 * 7
+/// Group all of `b` with one lookup table, if its keys have few enough possible values. Pieces then
+/// share the groups' numbers, so there's nothing to match up afterwards.
+priv fn group_by_table(b: arrow.RecordBatch, key_at: [u64], plans: [Plan]) -> Option<(Vec<u64>, Vec<State>)> {
+    let n = b.num_rows()
+    if n <= CHUNK || key_at.len() == 0 { return .None }
+    for i in key_at { if b.column(i) is .Binary(_) { return .None } }
+    let parts: Vec<KeyPart> = []
+    let room: u64 = 1
+    for i in key_at {
+        let all = ordinal_range(b.column(i), 0, CHUNK)
+        for k in 1..(n + CHUNK - 1) / CHUNK {
+            let more = ordinal_range(b.column(i), k * CHUNK, chunk_end(k, n))
+            all = (std.num.min(all.0, more.0), std.num.max(all.1, more.1))
+        }
+        let p = part_for(all)?
+        if p.size * 4 > n { return .None }
+        room *= p.size
+        if room * 4 > n || room > 1 << 20 { return .None }
+        parts.push(move p)
+    }
+    let table: Vec<u32> = Vec.filled(room, NO_CODE)
+    let first_row: Vec<u64> = []
+    let states: Vec<State> = []
+    for p in plans { states.push(empty_state(p, 0)) }
+    for k in 0..(n + CHUNK - 1) / CHUNK {
+        let from = k * CHUNK
+        let tags = pack(b, key_at, parts, 0, from, chunk_end(k, n))
+        let ids: Vec<u32> = Vec.filled(tags.len(), 0)
+        let dst: [u32] = ids.slice_mut(0, tags.len())
+        for i in 0..tags.len() {
+            let c = table[tags[i]]
+            if c == NO_CODE {
+                c = first_row.len().to_u32()
+                table[tags[i]] = c
+                first_row.push(from + i)
+            }
+            dst[i] = c
+        }
+        let own = total_up(b, plans, ids, [], from, first_row.len(), [])
+        let same: Vec<u32> = Vec.with_capacity(first_row.len())
+        for g in 0..first_row.len() { same.push(g.to_u32()) }
+        for i in 0..plans.len() {
+            let more = empty_state(plans[i], first_row.len() - states[i].a.len())
+            states[i].a.append_move(move more.a)
+            states[i].b.append_move(move more.b)
+            merge(b, plans[i], mut states[i], own[i], same)
+        }
+    }
+    .Some((move first_row, move states))
+}
+
+/// Rows that [[distinct_at_first]] looks at.
+priv const GLANCE: u64 = CHUNK / 8
+
+/// How many different keys the first rows have, or 0 for a batch too small to bother.
+priv fn distinct_at_first(b: arrow.RecordBatch, key_at: [u64]) -> u64 {
+    if b.num_rows() < CHUNK / 2 { 0 } else { number_rows(b, key_at, 0, GLANCE).first_row.len() }
 }
 
 priv fn columns_needed(key_at: [u64], plans: [Plan]) -> Vec<u64> {
@@ -679,6 +737,12 @@ priv fn load_floats(col: arrow.Array, rows: [u64], base: u64, n: u64) -> Vec<u64
 @overflow(wrap)
 priv fn tally(ids: [u32], groups: u64) -> Vec<u64> {
     if groups == 1 { return [ids.len()] }
+    if side_by_side(ids.len(), groups) {
+        return add_lanes(groups, { mut lanes =>
+            for j in 0..ids.len() / 4 { for k in 0..4 { lanes[ids[j * 4 + k].to_u64() * 4 + k] += 1 } }
+            for i in ids.len() / 4 * 4..ids.len() { lanes[ids[i].to_u64() * 4] += 1 }
+        })
+    }
     let out: Vec<u64> = Vec.filled(groups, 0)
     let dst: [u64] = out.slice_mut(0, groups)
     for i in 0..ids.len() { dst[ids[i].to_u64()] += 1 }
@@ -701,7 +765,31 @@ priv fn sum_floats(bits: [u64], ids: [u32], groups: u64) -> Vec<u64> {
         sums[0] = (part[0] + part[1] + part[2] + part[3]).to_bits()
         return out
     }
+    if side_by_side(ids.len(), groups) {
+        let own: Vec<u64> = Vec.filled(groups * 4, 0)
+        let lanes: [u64] = own.slice_mut(0, groups * 4)
+        for j in 0..ids.len() / 4 { for k in 0..4 { add_float(mut lanes, ids[j * 4 + k].to_u64() * 4 + k, std.f64.from_bits(bits[j * 4 + k])) } }
+        for i in ids.len() / 4 * 4..ids.len() { add_float(mut lanes, ids[i].to_u64() * 4, std.f64.from_bits(bits[i])) }
+        for g in 0..groups { for k in 0..4 { add_float(mut sums, g, std.f64.from_bits(lanes[g * 4 + k])) } }
+        return out
+    }
     for i in 0..ids.len() { add_float(mut sums, ids[i].to_u64(), std.f64.from_bits(bits[i])) }
+    out
+}
+
+/// Whether to keep four totals for each group. Rows of one group often come one after another, and then
+/// every addition to a single total has to wait for the one before.
+@inline(always)
+@overflow(wrap)
+priv fn side_by_side(n: u64, groups: u64) -> bool { groups * 64 <= n }
+
+/// Whole-number totals out of four for each group, which `fill` adds up.
+@overflow(wrap)
+priv fn add_lanes(groups: u64, fill: (mut [u64]) -> ()) -> Vec<u64> {
+    let own: Vec<u64> = Vec.filled(groups * 4, 0)
+    fill(mut own.slice_mut(0, groups * 4))
+    let out: Vec<u64> = Vec.filled(groups, 0)
+    for g in 0..groups { out[g] = own[g * 4] + own[g * 4 + 1] + own[g * 4 + 2] + own[g * 4 + 3] }
     out
 }
 
@@ -718,6 +806,11 @@ priv fn sum_small(ords: [u64], ids: [u32], groups: u64, signed: bool) -> State {
         let sum: u64 = 0
         for i in 0..ids.len() { sum += (ords[i] ^ flip) & (ids[i].to_u64() - 1) }
         sums[0] = sum
+    } else if side_by_side(ids.len(), groups) {
+        a = add_lanes(groups, { mut lanes =>
+            for j in 0..ids.len() / 4 { for k in 0..4 { lanes[ids[j * 4 + k].to_u64() * 4 + k] += ords[j * 4 + k] ^ flip } }
+            for i in ids.len() / 4 * 4..ids.len() { lanes[ids[i].to_u64() * 4] += ords[i] ^ flip }
+        })
     } else {
         for i in 0..ids.len() { sums[ids[i].to_u64()] += ords[i] ^ flip }
     }

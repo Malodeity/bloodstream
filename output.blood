@@ -136,8 +136,8 @@ pub enum Text {
 
 /// Turn a CSV or JSON file of any size into a Parquet file. Gives how many rows it has.
 ///
-/// That's how to query text that doesn't fit in memory: [[query_each]] and [[query_to]] can then read
-/// the new file. Columns and types are those that [[read_csv]] and [[read_json]] give. `file` should
+/// Worth it for a file that gets more than one question, as Parquet is much quicker to read. For a single
+/// one, there are [[query_text_each]] and [[query_text_to]]. Columns and types are those that [[read_csv]] and [[read_json]] give. `file` should
 /// be a memory map (`std.sys.Fs.mmap_ro_os`).
 ///
 /// The file only appears at `path` once it's complete, and replaces one that's already there.
@@ -153,6 +153,81 @@ pub fn text_to_parquet(
     }
     std.sys.AtomicFile.commit_with(move staged, .None)?
     rows
+}
+
+/// [[query_each]] for a CSV or JSON file, of any size. If it doesn't fit in memory, the columns that the
+/// query needs go through a temporary file.
+pub fn query_text_each(
+    file: [u8], text: Text, q: Query, options: StreamOptions, each: |move arrow.RecordBatch| -> bool from { each },
+) needs { parquet.Fast, std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+    let own = needed_text(text, q, options)
+    if fits_in_memory(file, options) {
+        let _ = each(query_batch(read_text(file, own)?, q)?)
+        return
+    }
+    let dir = temp_folder(options)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let path = "${dir}/text.parquet"
+    let _ = text_to_parquet(file, own, path)?
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { let _ = try std.ReadMap.close(move map) }
+    query_each(map.view_of(), q, options, each)?
+}
+
+/// [[query_to]] for a CSV or JSON file, of any size. See [[query_text_each]].
+pub fn query_text_to(
+    file: [u8], text: Text, q: Query, options: StreamOptions, path: str, format: Format,
+) -> u64 needs { parquet.Fast, std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+    let own = needed_text(text, q, options)
+    if fits_in_memory(file, options) {
+        let b = query_batch(read_text(file, own)?, q)?
+        write_to(b, path, format)?
+        return b.num_rows()
+    }
+    let dir = temp_folder(options)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let staged = "${dir}/text.parquet"
+    let _ = text_to_parquet(file, own, staged)?
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(staged))?
+    defer { let _ = try std.ReadMap.close(move map) }
+    query_to(map.view_of(), q, options, path, format)?
+}
+
+/// Text takes a few times its size once it's read, and joins with files are made for streaming.
+priv fn fits_in_memory(file: [u8], options: StreamOptions) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    options.joins.len() == 0 && file.len() <= memory_to_use(options) / 6
+}
+
+priv fn read_text(file: [u8], text: Text) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    match text {
+        .Csv(c) => concat(read_csv(file, c)?)?,
+        .Json(columns) => concat(read_json(file, columns)?)?,
+    }
+}
+
+/// `text`, but without columns that the query doesn't use, unless the caller picked some.
+priv fn needed_text(text: Text, q: Query, options: StreamOptions) -> Text {
+    let names: Vec<str> = []
+    let grouped = q.group.len() > 0 || q.aggs.len() > 0
+    // A join can rename columns, so then all of them count. So they do if all are asked for.
+    if q.joins.len() == 0 && options.joins.len() == 0 && (grouped || q.select.len() > 0) {
+        let used: Vec<str> = q.group.clone()
+        for a in q.aggs { if a.op != .CountRows { used.push(a.column.clone()) } }
+        if !grouped {
+            for n in q.select { used.push(n.clone()) }
+            for s in q.sort { used.push(s.column.clone()) }
+            if q.having is .Some(f) { filter_columns(f, mut used) }
+        }
+        if q.filter is .Some(f) { filter_columns(f, mut used) }
+        for n in used { if !names.contains(n) { names.push(n.clone()) } }
+    }
+    match text {
+        .Csv(c) => .Csv(CsvOptions {
+            delimiter: c.delimiter, header: c.header, columns: if c.columns.len() > 0 { c.columns.clone() } else { move names },
+            types: c.types.map { t => (t.0.clone(), t.1.clone()) },
+        }),
+        .Json(columns) => .Json(if columns.len() > 0 { columns.clone() } else { move names }),
+    }
 }
 
 priv fn fill_from_text(
