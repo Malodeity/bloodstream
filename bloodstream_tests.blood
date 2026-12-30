@@ -523,6 +523,35 @@ test "a footer that claims absurd sizes fails, and doesn't trap" {
     }
 }
 
+test "grouping in spans gives what grouping it all does" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let lines: Vec<u8> = []
+        lines.push_bytes("t,k,v\n")
+        // Texts and numbers show up in another order in every row group, and some are missing.
+        for i in 0..40_000 {
+            let t = if i % 11 == 0 { "" } else { "n${(i / 1000 + i) % 37}" }
+            let k = if i % 13 == 0 { "" } else { "${(i * 7) % 20 + 100}" }
+            lines.push_bytes("${t},${k},${i % 100}.5\n")
+        }
+        let all = concat(read_csv(lines)?)?
+        let file = write_parquet(all, WriteOptions { row_group_rows: 5_000 })?
+        let q = Query { group: ["t", "k"], aggs: [Agg { op: .Sum, column: "v", name: "x" }, Agg { op: .Max, column: "v", name: "m" }, Agg { op: .CountRows, name: "n" }] }
+        let want = write_csv(group_by(all, q.group, q.aggs)?)?
+        assert write_csv(query(file, q)?)? == want
+
+        // It must have gone that way, and give up on a footer that isn't right.
+        let meta = parquet.read_metadata(file)?
+        let schema = schema_of(meta)?
+        let source = Source { file, meta, schema, check: .None, coded: [0] }
+        let plan = plan_pieces(all.slice(0, 0)?, q)?
+        let groups = numbers(8)
+        let parts = table_keys(source, groups, [0, 1, 2], plan) ?? { fail Error.KeyMismatch }
+        assert group_by_spans(source, groups, [0, 1, 2], plan, parts, q.aggs)? is .Some(_)
+        parts[1].size = 5
+        assert group_by_spans(source, groups, [0, 1, 2], plan, parts, q.aggs)? is .None
+    }
+}
+
 test "ranges of rows to read merge, overlap and leave gaps" {
     assert common_ranges([(0, 10), (20, 30)], [(5, 25)]) == [(5, 10), (20, 25)]
     assert common_ranges([(0, 10)], [(10, 20)]).len() == 0

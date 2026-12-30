@@ -79,7 +79,7 @@ pub fn query_each(
     let joined = arrow.RecordBatch.new_empty(source.schema.project(wanted)?)?
     let pieces: Option<PiecePlan> = .None
     if sides.len() == 0 {
-        let small = for j in q.joins { if j.batch.num_rows() > rows / std.num.max(scan.groups.len(), 1) { break false } } else { true }
+        let small = for j in q.joins { if !joins_well(j, rows / std.num.max(scan.groups.len(), 1)) { break false } } else { true }
         if small { pieces = .Some(plan_pieces(joined, q)?) }
     }
     for i in 0..sides.len() { joined = join(joined, st.joins[i].empty, options.joins[i].left_on, options.joins[i].right_on, options.joins[i].kind)? }
@@ -301,6 +301,8 @@ priv struct Side {
 /// A join with a file: with all of its rows, or with both sides dealt out to disk by key.
 priv struct Joining {
     priv whole: Option<arrow.RecordBatch>,
+    /// For `whole`, if it can have one.
+    priv table: Option<NumberTable> = .None,
     priv empty: arrow.RecordBatch,
     priv parts: u64 = 0,
     priv right: Option<Spill> = .None,
@@ -383,6 +385,7 @@ priv fn load_side(
         held = 0
     }
     if out.right is .None { out.whole = .Some(if batches.len() == 0 { out.empty.slice(0, 0)? } else { concat(batches)? }) }
+    if out.whole is .Some(right) { out.table = ready_table(right, j.right_on)? }
     out
 }
 
@@ -441,7 +444,7 @@ priv fn add_rows(
     let grouped = q.group.len() > 0 || q.aggs.len() > 0
     // Each join hashes its whole right side again, which had better not outweigh the left.
     let widest: u64 = 0
-    for i in at..joins.len() { if st.joins[i].whole is .Some(right) { widest = std.num.max(widest, right.num_rows()) } }
+    for i in at..joins.len() { if st.joins[i].table is .None { if st.joins[i].whole is .Some(right) { widest = std.num.max(widest, right.num_rows()) } } }
     for j in q.joins { widest = std.num.max(widest, j.batch.num_rows()) }
     let rows: u64 = 0
     for b in batches { rows += b.num_rows() }
@@ -467,7 +470,7 @@ priv fn join_wholes(
 ) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     for i in from..to {
         let j: WithFile = joins[i]
-        if st.joins[i].whole is .Some(right) { b = join_for(b, right, j.left_on, j.right_on, j.kind, kept_after(st, i))? }
+        if st.joins[i].whole is .Some(right) { b = join_for(b, right, j.left_on, j.right_on, j.kind, kept_after(st, i), st.joins[i].table)? }
     }
     b
 }
@@ -569,7 +572,7 @@ priv fn join_in_turns(
         let side = if r.len() == 0 { st.joins[i].empty.slice(0, 0)? } else { concat(read_blocks(right_file, r)?)? }
         for l in ls {
             if st.done { return }
-            let b = join_for(concat(read_blocks(left_file, l)?)?, side, j.left_on, j.right_on, j.kind, keep)?
+            let b = join_for(concat(read_blocks(left_file, l)?)?, side, j.left_on, j.right_on, j.kind, keep, .None)?
             add_rows(mut st, q, joins, i + 1, [move b], each)?
         }
     }
@@ -583,7 +586,7 @@ priv fn join_part(
     let rs = bundles(right, p, std.u64.MAX)
     if ls.len() == 0 || (rs.len() == 0 && j.kind is .Inner) { return [] }
     let side = if rs.len() == 0 { empty.slice(0, 0)? } else { concat(read_blocks(right_file, rs[0])?)? }
-    [join_for(concat(read_blocks(left_file, ls[0])?)?, side, j.left_on, j.right_on, j.kind, keep)?]
+    [join_for(concat(read_blocks(left_file, ls[0])?)?, side, j.left_on, j.right_on, j.kind, keep, .None)?]
 }
 
 /// The blocks of one part, in groups of about `most` bytes.

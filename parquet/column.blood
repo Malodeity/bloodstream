@@ -537,10 +537,15 @@ priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64, coded: bool
     let valid: Vec<u8> = []
     let values: Vec<u8> = []
     // A corrupt file can claim any number of rows, so reserve no more than its size makes likely.
-    values.reserve_u8(std.num.min(entries * width, clen * 64))
+    // Texts take about what the writer says, or more if it used a dictionary.
+    let hint = if pt == .ByteArray && !coded { std.num.max(cm.total_uncompressed_size, 0).to_u64() } else { entries * (if coded { 4 } else { width }) }
+    values.reserve_u8(std.num.min(hint, clen * 64))
     let offsets: Vec<u8> = []
     let bools = arrow.BitmapBuilder.new()
-    if pt == .ByteArray { offsets.push_u32_le(0) }
+    if pt == .ByteArray {
+        if !coded { offsets.reserve_u8(std.num.min(entries + 1, clen * 16) * 4) }
+        offsets.push_u32_le(0)
+    }
 
     // Entries read, and the rows they make. These only differ inside lists.
     let read: u64 = 0

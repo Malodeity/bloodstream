@@ -116,17 +116,31 @@ priv fn read_all(
     let placed: Vec<Option<arrow.Array>> = if size == 0 { [] } else {
         std.tasks.par_map_dynamic(picked, 1) { i => read_placed(file, meta, groups, i, size, rows) }
     }
+    // One text column at a time keeps every core busy if there are parts enough.
+    if groups.len() > std.tasks.Tasks.width() * 4 {
+        for k in 0..placed.len() { if placed[k] is .None { placed[k] = read_texts(file, meta, groups, picked[k], size, rows) } }
+    }
     let rest: Vec<u64> = []
     for k in 0..picked.len() { if k >= placed.len() || placed[k] is .None { rest.push(k) } }
-    if rest.len() == picked.len() {
-        if groups.len() == 0 { return arrow.RecordBatch.new_empty(schema.clone())? }
-        return gather_up(read_loose(file, meta, schema, groups, picked)?)?
-    }
+    if groups.len() == 0 { return arrow.RecordBatch.new_empty(schema.clone())? }
+    // The others are read in parts and then joined, which takes twice their room for a moment. So go a few
+    // at a time, though never so few that cores have nothing to do.
     let others: Vec<arrow.Array> = []
-    if rest.len() > 0 {
-        let at: Vec<u64> = rest.map { k => picked[k] }
-        others = gather_columns(read_loose(file, meta, schema.project(rest)?, groups, at)?)?.arrays
+    let sizes: Vec<u64> = rest.map { k => size_in(meta, groups, picked[k]) }
+    let all: u64 = 0
+    for s in sizes { all += s }
+    while others.len() < rest.len() {
+        let some: Vec<u64> = []
+        let held: u64 = 0
+        while others.len() + some.len() < rest.len() && (held < all / 8 || some.len() * groups.len() < std.tasks.Tasks.width()) {
+            held += sizes[others.len() + some.len()]
+            some.push(rest[others.len() + some.len()])
+        }
+        let at: Vec<u64> = some.map { k => picked[k] }
+        let Columns { arrays, .. } = gather_columns(read_loose(file, meta, schema.project(some)?, groups, at)?)?
+        others.append_move(move arrays)
     }
+    if placed.len() == 0 { return with_columns(schema, move others, rows)? }
     let cols: Vec<arrow.Array> = []
     let next: u64 = 0
     for p in move placed {
@@ -136,6 +150,83 @@ priv fn read_all(
         }
     }
     with_columns(schema, move cols, rows)?
+}
+
+/// About how many bytes column `col` takes in all of `groups`.
+priv fn size_in(meta: parquet.FileMetaData, groups: [u64], col: u64) -> u64 {
+    let total: u64 = 0
+    for g in groups { total += column_size(meta.row_groups[g], meta, col) }
+    total
+}
+
+/// [[read_placed]] for strings. Parts are read a few at a time and copied to their place, so that there are
+/// never two of everything.
+priv fn read_texts(
+    file: [u8], meta: parquet.FileMetaData, groups: [u64], col: u64, size: u64, rows: u64,
+) -> Option<arrow.Array> needs { std.tasks.Tasks } {
+    let column = meta.columns.get_view(col)?
+    let field: Option<arrow.Field> = try parquet.arrow_field(meta, column)
+    let kind: arrow.BinaryKind = match (field?).data_type { .Utf8 => .Utf8, .Binary => .Binary, _ => return .None }
+    if size % 8 != 0 { return .None }
+    let ends: Vec<u8> = Vec.filled((rows + 1) * 4, 0)
+    let bits: Vec<u8> = []
+    let data: Vec<u8> = []
+    let total: u64 = 0
+    let step = std.tasks.Tasks.width() * 4
+    let next: u64 = 0
+    while next < groups.len() {
+        let to = std.num.min(next + step, groups.len())
+        let done = std.tasks.par_map_dynamic(groups[next..to], 1) { g =>
+            let a: Option<arrow.Array> = try parquet.read_column(file, meta, g, col)
+            a
+        }
+        let parts: Vec<arrow.Array> = []
+        for d in move done { parts.push(d?) }
+        // Where each part's bytes go.
+        let starts: Vec<u64> = [total]
+        for i in 0..parts.len() {
+            if parts[i].len() != meta.row_groups[groups[next + i]].num_rows.to_u64() { return .None }
+            total += raw_len(parts[i])
+            starts.push(total)
+        }
+        if total > std.i32.MAX.to_u64() { return .None }
+        if total > data.len() {
+            // Going by the parts so far, and with some to spare: memory that's never touched costs nothing.
+            let room = std.num.max(total, (total.to_f64() * (rows.to_f64() / (to * size).to_f64()) * 1.2).to_u64() + (1 << 20))
+            let bigger: Vec<u8> = Vec.filled(room, 0)
+            let _ = std.slice.copy_bytes(mut bigger[0..starts[0]], data[0..starts[0]])
+            data = move bigger
+        }
+        std.tasks.par_for_chunks_mut(mut data.slice_mut(starts[0], total), BLOCK) { k, mut dst =>
+            for s in stretches(starts, starts[0] + k * BLOCK, starts[0] + k * BLOCK + dst.len()) {
+                let at = s.at - starts[0] - k * BLOCK
+                copy_raw(parts[s.part], s.from, mut dst[at..at + s.len])
+            }
+        }
+        std.tasks.par_for_chunks_mut(mut ends.slice_mut((next * size + 1) * 4, (std.num.min(to * size, rows) + 1) * 4), size * 4) { k, mut dst =>
+            if parts[k] is .Binary(x) { shift_ends(bytes_column(x), 0, x.len(), data_span(x).0, starts[k], false, mut dst) }
+        }
+        for i in 0..parts.len() {
+            if parts[i].null_count() == 0 { continue }
+            if bits.len() == 0 { bits = Vec.filled((rows + 7) / 8, 255) }
+            let ok = valid_rows(parts[i], [], 0, parts[i].len())
+            let from = (next + i) * size / 8
+            for b in 0..(ok.len() + 7) / 8 {
+                let byte: u8 = 0
+                for j in b * 8..std.num.min(b * 8 + 8, ok.len()) { byte |= (if ok[j] { 1u8 } else { 0 }) << (j % 8).to_u8() }
+                bits[from + b] = byte
+            }
+        }
+        next = to
+    }
+    data.truncate(total)
+    let nulls = arrow.NullBuffer.none(rows)
+    if bits.len() > 0 {
+        let made: Option<arrow.NullBuffer> = try arrow.NullBuffer.from_buffer(buffer_of(move bits), 0, rows)
+        nulls = made?
+    }
+    let a: Option<arrow.BinaryArray> = try arrow.BinaryArray.from_parts(kind, buffer_of(move ends), buffer_of(move data), move nulls, 0, rows)
+    .Some(.Binary(a?))
 }
 
 /// One column of `groups`, which have `size` rows each, or less for the last. `None` if it has to be

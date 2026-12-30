@@ -498,13 +498,17 @@ priv fn group_split(b: arrow.RecordBatch, key_at: [u64], plans: [Plan]) -> Group
         let states = total_up(b, plans, c.keys.codes, c.rows, 0, c.keys.first_row.len(), near)
         (c.keys.first_row, states)
     }
+    // These are big, and only what's in the splits counts from here on.
+    dealt = []
+    carried = []
+    whole = []
     // Put groups back in the order they first appear.
-    let firsts: Vec<Vec<u64>> = []
-    for p in parts { firsts.push(p.0.clone()) }
+    let firsts: Vec<[u64]> = []
+    for p in parts { firsts.push(p.0.view_of()) }
     let seen = std.tasks.par_map_dynamic(chunks(n), 1) { k => first_seen(firsts, k) }
-    let rows: Vec<Vec<u64>> = []
-    for f in seen { rows.push(f.1.clone()) }
-    let first_row = join_parts(rows)
+    let rows: Vec<[u64]> = []
+    for f in seen { rows.push(f.1.view_of()) }
+    let first_row = join_views(rows)
     let states: Vec<State> = []
     for i in 0..plans.len() {
         let m = plans[i].method
