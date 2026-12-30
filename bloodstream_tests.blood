@@ -523,6 +523,23 @@ test "a footer that claims absurd sizes fails, and doesn't trap" {
     }
 }
 
+test "texts spread over many row groups come back whole, gaps too" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let lines: Vec<u8> = []
+        lines.push_bytes("t\n")
+        for i in 0..20_050 { lines.push_bytes(if i / 1000 % 3 == 1 && i % 7 == 0 { "\n" } else { "text ${i * 31}\n" }) }
+        let all = concat(read_csv(lines)?)?
+        let file = write_parquet(all, WriteOptions { row_group_rows: 40 })?
+        let meta = parquet.read_metadata(file)?
+        let groups = numbers(meta.row_groups.len())
+        assert groups.len() == 502
+        // The last row group is a short one.
+        let got = read_texts(file, meta, groups, 0, 40, 20_050) ?? { fail Error.KeyMismatch }
+        assert got.null_count() == all.column(0).null_count() && got.null_count() > 0
+        assert write_csv(with_columns(all.schema(), [move got], 20_050)?)? == write_csv(all)?
+    }
+}
+
 test "grouping in spans gives what grouping it all does" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         let lines: Vec<u8> = []

@@ -170,8 +170,11 @@ priv fn total_span(
             }
             own_parts.push(KeyPart { lo: parts[i].lo, size: parts[i].size, codes: move codes })
         }
-        for k in chunks(n) {
-            let (from, to) = (k * CHUNK, chunk_end(k, n))
+        let to: u64 = 0
+        while to < n {
+            // Every piece has a total for each group, so with many groups it takes many rows to be worth it.
+            let from = to
+            to = std.num.min(from + std.num.max(CHUNK, out.tags.len() * 4), n)
             for i in 0..parts.len() {
                 if own_parts[i].codes.len() > 0 { continue }
                 let (lo, hi) = ordinal_range(b.column(p.key_at[i]), from, to)
