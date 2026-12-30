@@ -120,8 +120,8 @@ Parquet files use.
 
 Why: Google's method finds the next instruction before it finishes the current copy, with fewer branches for the
 processor to guess wrong. That's quicker on text, and slower on regular data such as a column of ids. `main` uses
-that method for text, rewritten in Blood, and Blood's own unpacker for the rest. `with-c` uses it for everything,
-rewritten in C. On an M1 Pro, `with-c` read columns of irregular numbers up to 15% faster, a column of ids 25%
+that method for text, rewritten in Blood, and Blood's own unpacker for the rest. `with-c` does the same for text, but
+uses Google's method in C for the rest. On an M1 Pro, `with-c` read columns of irregular numbers up to 15% faster, a column of ids 25%
 slower, and text about as fast.
 
 ```sh
@@ -141,9 +141,9 @@ python3 bench/bench.py    # every job's time and peak memory next to DuckDB's
 python3 bench/table.py    # write the saved results to docs/benchmarks.md
 ```
 
-On an M1 Pro with 16 GB, `bloodstream` was faster than DuckDB 2.0.1 in 104 of 106 jobs, and took 3 to 25%
-longer in the other two. It used less memory in 74, and up to 1.7 times more in the worst. The Mac counts
-big blocks that a program has freed but not handed back. Without those it used less in 99, and up to 1.5 times
+On an M1 Pro with 16 GB, `bloodstream` was faster than DuckDB 2.0.1 in 104 of 106 jobs, and took about 4%
+longer in the other two. It used less memory in 72, and up to 1.7 times more in the worst. The Mac counts
+big blocks that a program has freed but not handed back. Without those it used less in 102, and up to 1.15 times
 more. The data is made up, and DuckDB runs SQL from Python, so try your own. [All 106 results are here](benchmarks.md).
 
 On real data, New York's 19.7 million Uber and Lyft trips of January 2024 (`fhvhv_tripdata_2024-01.parquet`),
