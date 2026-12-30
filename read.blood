@@ -172,10 +172,11 @@ priv fn read_texts(
     let bits: Vec<u8> = []
     let data: Vec<u8> = []
     let total: u64 = 0
-    let step = std.tasks.Tasks.width() * 4
+    // Rounds of the same size, as cores would wait for each other in a small last one.
+    let rounds = std.num.max(groups.len() / (std.tasks.Tasks.width() * 4), 1)
     let next: u64 = 0
-    while next < groups.len() {
-        let to = std.num.min(next + step, groups.len())
+    for round in 0..rounds {
+        let to = groups.len() * (round + 1) / rounds
         let done = std.tasks.par_map_dynamic(groups[next..to], 1) { g =>
             let a: Option<arrow.Array> = try parquet.read_column(file, meta, g, col)
             a
@@ -206,15 +207,19 @@ priv fn read_texts(
         std.tasks.par_for_chunks_mut(mut ends.slice_mut((next * size + 1) * 4, (std.num.min(to * size, rows) + 1) * 4), size * 4) { k, mut dst =>
             if parts[k] is .Binary(x) { shift_ends(bytes_column(x), 0, x.len(), data_span(x).0, starts[k], false, mut dst) }
         }
-        for i in 0..parts.len() {
-            if parts[i].null_count() == 0 { continue }
+        let gaps: u64 = 0
+        for p in parts { gaps += p.null_count() }
+        if gaps > 0 {
             if bits.len() == 0 { bits = Vec.filled((rows + 7) / 8, 255) }
-            let ok = valid_rows(parts[i], [], 0, parts[i].len())
-            let from = (next + i) * size / 8
-            for b in 0..(ok.len() + 7) / 8 {
-                let byte: u8 = 0
-                for j in b * 8..std.num.min(b * 8 + 8, ok.len()) { byte |= (if ok[j] { 1u8 } else { 0 }) << (j % 8).to_u8() }
-                bits[from + b] = byte
+            std.tasks.par_for_chunks_mut(mut bits.slice_mut(next * size / 8, (std.num.min(to * size, rows) + 7) / 8), size / 8) { k, mut dst =>
+                if parts[k].null_count() > 0 {
+                    let ok = valid_rows(parts[k], [], 0, parts[k].len())
+                    for b in 0..dst.len() {
+                        let byte: u8 = 0
+                        for j in b * 8..std.num.min(b * 8 + 8, ok.len()) { byte |= (if ok[j] { 1u8 } else { 0 }) << (j % 8).to_u8() }
+                        dst[b] = byte
+                    }
+                }
             }
         }
         next = to

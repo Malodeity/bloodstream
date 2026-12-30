@@ -33,7 +33,7 @@ First, [install Blood](https://github.com/anomalyco/blood#get-started). Then mak
 
 ```sh
 blood new sales && cd sales
-blood pkg add github:Malodeity/bloodstream@v0.4.0 --caps=Fs,Scheduler
+blood pkg add github:Malodeity/bloodstream@v0.4.1 --caps=Fs,Scheduler
 ```
 
 `--caps` gives it two permissions: `Fs` to use files, and `Scheduler` to use all your cores.
