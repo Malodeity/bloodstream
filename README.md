@@ -137,7 +137,7 @@ own files. [More on the tests, and how to run them](docs/details.md#checks).
 - **It works on Mac, Linux and Windows.** Every change is tested on all three, with Blood v0.0.27. The speeds above
   are from a Mac.
 - **A few things don't work yet.** [Here's the checklist](docs/details.md#limits).
-- **There's a second version**, `with-c`, that opens some text-heavy files a bit faster but is harder to set up. Most
+- **There's a second version**, `with-c`, that opens some files a bit faster but is harder to set up. Most
   people don't need it. [Here's the difference](docs/details.md#two-versions).
 
 ## Found a problem?
@@ -149,5 +149,5 @@ own files. [More on the tests, and how to run them](docs/details.md#checks).
 MIT, see [LICENSE](LICENSE).
 
 The files in `parquet/`, except `column.blood`, are adapted from Blood's `parquet` package. See
-[LICENSE-BLOOD](LICENSE-BLOOD) (MIT, Copyright (c) 2026 Anomaly). On `with-c`, `unsnap/unsnap.c` is adapted from
-Google's Snappy, under the BSD licence in `unsnap/COPYING`.
+[LICENSE-BLOOD](LICENSE-BLOOD) (MIT, Copyright (c) 2026 Anomaly). `parquet/unsnap.blood`, and `unsnap/unsnap.c`
+on `with-c`, are adapted from Google's Snappy, under the BSD licence in [LICENSE-SNAPPY](LICENSE-SNAPPY).

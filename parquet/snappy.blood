@@ -3,7 +3,8 @@
 namespace bloodstream.parquet
 
 /// Decode a Snappy raw block (with leading varint uncompressed length `target_len`) into `out`
-/// via `pkg/snappy`.
+/// via `pkg/snappy`, or [[unsnap]] for `texts`. Numbers follow patterns that processors guess well, which suits
+/// the first. In texts there are none.
 ///
 /// Replaces `out`'s contents with the decoded payload (reusing `out`'s already-initialized
 /// prefix to avoid re-zeroing `0..target_len` on repeated pages; prior bytes never affect
@@ -15,6 +16,7 @@ priv fn snappy_decompress_into(
     max_out: u64,
     expected: u64,
     has_expected: bool,
+    texts: bool,
     mut out: Vec<u8>,
 ) -> u64 fails { Error } {
     errdefer out.clear()
@@ -32,6 +34,13 @@ priv fn snappy_decompress_into(
     if has_expected && target_len != expected {
         fail .InvalidSnappy
     }
+    if texts {
+        // The length takes 7 bits to a byte.
+        let head: u64 = 1
+        while src[head - 1] >= 128 { head += 1 }
+        if !unsnap(src, head, target_len, mut out) { fail .InvalidSnappy }
+        return target_len
+    }
     out.resize_u8(target_len, 0)
     {
         let dst = out.slice_mut(0, target_len)
@@ -48,6 +57,7 @@ priv fn decompress_page_into(
     codec: CompressionCodec,
     src: [u8],
     expected_len: u64,
+    texts: bool,
     mut zstd_scratch: std.compress.zstd.DecompressScratch,
     mut out: Vec<u8>,
 ) fails { Error } {
@@ -65,7 +75,7 @@ priv fn decompress_page_into(
             out.push_bytes(src)
         },
         .Snappy => {
-            let _ = snappy_decompress_into(src, MAX_PAGE_BYTES, expected_len, true, mut out)?
+            let _ = snappy_decompress_into(src, MAX_PAGE_BYTES, expected_len, true, texts, mut out)?
         },
         .Zstd => {
             out.clear()
