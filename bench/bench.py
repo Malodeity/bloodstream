@@ -10,7 +10,7 @@ Exits with 1 if a job is slower than DuckDB and wasn't already in the saved resu
 slower than those. A job has to fail a second, longer try as well. Needs `blood` on the PATH and Python with duckdb, numpy and pyarrow.
 Data goes to ~/.cache/bloodstream-bench, or $BLOODSTREAM_BENCH_DIR. Run it on an idle machine.
 """
-import argparse, json, os, subprocess, sys
+import argparse, json, os, re, subprocess, sys
 
 import build
 
@@ -263,13 +263,17 @@ for _ in range(j['runs']):
 
 def run(cmd):
     """Best time in ms and peak memory in MB."""
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, "BLOOD_THREADS": THREADS}) as p:
+    mac = sys.platform == "darwin"
+    with subprocess.Popen(["/usr/bin/time", "-l", *cmd] if mac else cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, env={**os.environ, "BLOOD_THREADS": THREADS}) as p:
         text, err = p.stdout.read(), p.stderr.read()
         _, status, usage = os.wait4(p.pid, 0)
         p.returncode = os.waitstatus_to_exitcode(status)
     if p.returncode:
-        raise RuntimeError(f"exit {p.returncode}: {err[-300:]}")
-    size = usage.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
+        raise RuntimeError(f"exit {p.returncode}: {err[:300]}")
+    # The Mac's "footprint" leaves out pages of mapped files, which cost nothing: the system drops them
+    # when it needs the room. Linux only gives a peak that includes them, so there our numbers look worse.
+    size = int(re.search(r"(\d+)\s+peak memory footprint", err)[1]) / (1 << 20) if mac else usage.ru_maxrss / 1024
     return min(float(x.split(":")[0]) for x in text.split()) / 1e3, size
 
 
