@@ -94,6 +94,42 @@ priv fn decompress_page_into(
                 fail .InvalidGzip
             }
         },
-        other => fail .UnsupportedCodec { code: codec_code(other) },
+        .Brotli => {
+            out.clear()
+            let got: u64 = brotli.decompress_into(src, expected_len, mut out) catch { _ => fail .InvalidBrotli }
+            if got != expected_len { fail .InvalidBrotli }
+        },
+        .Lz4Raw | .Lz4 => {
+            // A byte makes 255 at most.
+            if expected_len > src.len() * 255 + 64 { fail .SizeLimit }
+            out.resize_u8(expected_len, 0)
+            let dst = out.slice_mut(0, expected_len)
+            if codec == .Lz4 && unpack_hadoop_lz4(src, mut dst) { return }
+            let got: u64 = lz4.decompress_block_slice(src, mut dst) catch {
+                // Some old writers used LZ4's file format.
+                _ => if codec == .Lz4 { lz4.decompress_frame_slice(src, mut dst) catch { _ => fail .InvalidLz4 } } else { fail .InvalidLz4 },
+            }
+            if got != expected_len { fail .InvalidLz4 }
+        },
+        .Lzo => fail .UnsupportedCodec { code: codec_code(codec) },
     }
+}
+
+/// The old `LZ4` codec as Hadoop writes it: blocks that each start with their size before and after
+/// compression. `false` if this is something else.
+priv fn unpack_hadoop_lz4(src: [u8], mut dst: [u8]) -> bool {
+    let from: u64 = 0
+    let to: u64 = 0
+    while from < src.len() {
+        if src.len() - from < 8 { return false }
+        let size = std.bytes.load_u32_be(src, from).to_u64()
+        let packed = std.bytes.load_u32_be(src, from + 4).to_u64()
+        from += 8
+        if packed > src.len() - from || size > dst.len() - to { return false }
+        let got: Option<u64> = try lz4.decompress_block_slice(src[from..from + packed], mut dst[to..to + size])
+        if got != .Some(size) { return false }
+        from += packed
+        to += size
+    }
+    to == dst.len()
 }

@@ -1,5 +1,7 @@
 # bloodstream
 
+[![tests](https://github.com/Malodeity/bloodstream/actions/workflows/tests.yml/badge.svg)](https://github.com/Malodeity/bloodstream/actions/workflows/tests.yml)
+
 **A data library for the [Blood](https://github.com/anomalyco/blood) programming language.**
 
 [Blood](https://blood-lang.org) is a new, very fast language for building anything: apps, websites, command-line
@@ -31,12 +33,10 @@ First, [install Blood](https://github.com/anomalyco/blood#get-started). Then mak
 
 ```sh
 blood new sales && cd sales
-blood pkg add github:Malodeity/bloodstream@v0.1.0 --caps=Fs,Scheduler
+blood pkg add github:Malodeity/bloodstream@v0.2.0 --caps=Fs,Scheduler
 ```
 
 `--caps` gives it two permissions: `Fs` to use files, and `Scheduler` to use all your cores.
-
-We've tested with Blood v0.0.26. If a newer one gives you trouble, run `blood toolchain use 0.0.26` in your project.
 
 Save this as `sales.csv`:
 
@@ -131,13 +131,12 @@ own files. [More on the tests, and how to run them](docs/details.md#checks).
 
 ## Good to know
 
-- **It's early**, like Blood itself. Expect changes, and don't rely on it for
-  anything important yet.
-- **It's only been tested on a Mac with Apple silicon.** It compiles for Linux and Windows, but
-  nobody has run it there yet. If you do, please [say how it went](https://github.com/Malodeity/bloodstream/issues).
-- **There are two versions.** Use the normal one. The other, `with-c`, uses some C code to open files with lots of
-  varied text a bit faster. [Here's the difference, and why](docs/details.md#two-versions).
-- **Some things aren't supported yet.** [Here's the list](docs/details.md#limits).
+- **It's early**, like Blood itself. Expect changes, and don't rely on it for anything important yet.
+- **It works on Mac, Linux and Windows.** Every change is tested on all three, with Blood v0.0.27. The speeds above
+  are from a Mac.
+- **A few things don't work yet.** [Here's the checklist](docs/details.md#limits).
+- **There's a second version**, `with-c`, that opens some text-heavy files a bit faster but is harder to set up. Most
+  people don't need it. [Here's the difference](docs/details.md#two-versions).
 
 ## Found a problem?
 

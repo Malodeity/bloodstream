@@ -40,6 +40,9 @@ priv fn fill_file(
     let failed = false
     let size: u64 = 0
     query_each(file, q, options) { move b =>
+        let changed: Option<Option<arrow.RecordBatch>> = try as_stored(b, !(format is .Parquet(_)))
+        if changed is .None { failed = true }
+        if changed is .Some(.Some(x)) { b = x }
         w.held += weigh(b)
         w.held_rows += b.num_rows()
         w.waiting.push(move b)
@@ -63,6 +66,7 @@ priv fn fill_file(
 pub fn write_to(
     b: arrow.RecordBatch, path: str, format: Format,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    if as_stored(b, !(format is .Parquet(_)))? is .Some(x) { return write_to(x, path, format)? }
     let staged = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 420)?
     try { fill_from(staged, b, format)? } catch {
         e => {
@@ -156,15 +160,15 @@ priv fn fill_from_text(
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
     let fd = std.sys.Fs.open_os(std.sys.AtomicFile.temp_path(staged), .ReadWrite)?
     defer std.sys.Fs.close_quiet(move fd)
-    let csv = CsvPlan { cuts: [0], delimiter: ',', width: 0, picked: [], names: [], types: [], given: [] }
+    let csv = CsvPlan { cuts: [0], how: Dialect { byte: ',', careful: false }, options: CsvOptions {}, width: 0, picked: [], names: [], types: [], given: [] }
     let json = JsonPlan { columns: [], pieces: [], root: Shape {}, sure: true }
     match text {
-        .Csv(c) => csv = plan_csv(file, c)?,
+        .Csv(c) => csv = plan_csv(file, c, false)?,
         .Json(columns) => json = plan_json(file, columns)?,
     }
     let is_csv = text is .Csv(_)
     let step = std.tasks.Tasks.width() * 4
-    // Types that turn out wrong are put right, and then it all starts over. Once, so that's two rounds at most.
+    // Types that turn out wrong are put right, and then it all starts over. So it does for a CSV file that needs more care. Each happens once at most.
     loop {
         let w = Writer { format: .Parquet(o), least: std.tasks.Tasks.width() }
         w.waiting.push(arrow.RecordBatch.new_empty(if is_csv { csv_schema(csv) } else { json_schema(json) })?)

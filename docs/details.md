@@ -64,25 +64,33 @@ Without a `sort`, rows can come in any order once groups or joins spill.
 
 ## Limits
 
-- **Parquet types:** integers, floats, decimals up to 38 digits, booleans, strings, binary, dates, times,
-  timestamps, lists, structs and maps. A map reads as a list of key and value structs.
-  `Float16`, enum, JSON and interval columns fail with an error, as do binary decimals wider than 16 bytes.
-- **Parquet encodings:** all but the old `BIT_PACKED`. Codecs: Snappy, Gzip, Zstd or none. No LZ4, Brotli or LZO.
-- **Writing Parquet:** dictionary and fixed-size list columns fail, and so do timestamps and times in
-  seconds. A timestamp keeps whether it has a time zone, but not which.
-- **CSV:** a quote in an odd place is an error, and lines can't end with a lone `\r`. Times of day, and
-  times finer than a microsecond, stay text. Integers too big for 64 bits become floats unless you give a type.
-- **CSV and JSON:** binary columns can't be written.
-- **Checksums:** page CRCs aren't checked, so some corruption inside a page goes unnoticed.
-- **Memory:** only `query_each`, `query_to` and `text_to_parquet` handle data that doesn't fit. Queries on big
-  CSV and JSON files go through `text_to_parquet` first. Row groups are read whole, so huge ones need more memory.
-- **Platforms:** tested on macOS (Apple silicon) only. The code compiles for Linux and for Windows on x86-64
-  and ARM64, but hasn't been run or timed there. Blood itself calls Windows experimental.
-- **GPU:** not used. Blood's `gpu` package is an interface with a simulator behind it, but Metal can be called
-  through Blood's C interface, which every user of the package would have to allow. In a trial outside Blood on an
-  M1 Pro, the GPU filtered and summed 100 million rows in 5 ms, but a simple group by took 156 ms against 11 ms
-  on the CPU. Metal has no 64-bit floats either, so sums of them would differ.
-  More cores and memory are picked up without any setting.
+Fixed in version 0.2:
+
+- [x] **Unusual column types** (half-precision numbers, intervals, enums, JSON) now open.
+- [x] **LZ4 and Brotli files** now open.
+- [x] **Damaged files** are noticed, if the file has checksums. You get an error, not wrong numbers.
+- [x] **Saving** dictionary columns, fixed-size lists, times in seconds and dates in milliseconds now works.
+- [x] **Time zones** keep their name, such as `Europe/Paris`.
+- [x] **Binary data** can be saved to CSV and JSON, as base64 text.
+- [x] **Messy CSV files** now open: quotes in the middle of a value, and line ends from old Macs. Times of day are
+  recognised.
+- [x] **Parquet files made of one huge block** can be queried without loading all of it.
+- [x] **Linux and Windows:** every change is now tested there too.
+
+Still open:
+
+| What | What happens now | Why |
+|---|---|---|
+| Decimals with more than 38 digits | An error | Blood's Arrow package has no type that big |
+| Files packed with LZO | An error | It's very rare, and Blood has no code for it |
+| Saving durations | An error | Parquet has no such type |
+| Nested columns (lists, structs) in a huge block | Read whole, so they need more memory | Rows are harder to find in them |
+| CSV times finer than a microsecond | Stay text | Rounding them would lose digits |
+| Big CSV or JSON files | Take an extra step: `text_to_parquet` first | Types can change late in a file |
+| Graphics cards (GPU) | Not used | Only simple sums got faster when we tried. Grouping was much slower |
+
+A few things are choices, not gaps: whole numbers too big for 64 bits become floating-point numbers in
+CSV unless you give a type, and a map column reads as a list of key and value pairs.
 
 ## Two versions
 

@@ -8,7 +8,9 @@ priv const FITS_FLOAT: u8 = 4
 priv const FITS_DATE: u8 = 8
 priv const FITS_TIME: u8 = 16
 priv const FITS_ZONED: u8 = 32
-priv const FITS_ALL: u8 = 63
+/// Only looked for in CSV.
+priv const FITS_CLOCK: u8 = 64
+priv const FITS_ALL: u8 = 127
 
 priv const MICROS_PER_DAY: i64 = 86_400_000_000
 
@@ -19,6 +21,7 @@ priv fn fits_of(v: [u8]) -> u8 {
     if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' {
         if parse_int(v) is .Some(_) { return FITS_INT | FITS_FLOAT }
         if parse_date(v) is .Some(_) { return FITS_DATE | FITS_TIME }
+        if v.len() >= 8 && v[2] == ':' { if parse_clock(v) is .Some(_) { return FITS_CLOCK } }
         if parse_moment(v) is .Some((_, zoned)) { return if zoned { FITS_ZONED } else { FITS_TIME } }
     } else if parse_bool(v) is .Some(_) { return FITS_BOOL }
     let x: Option<f64> = try std.num.parse_f64_bytes(v)
@@ -33,6 +36,7 @@ priv fn type_that_fits(fits: u8) -> arrow.DataType {
     else if fits & FITS_DATE != 0 { .Date32 }
     else if fits & FITS_TIME != 0 { .Timestamp { unit: .Microsecond, timezone: .None } }
     else if fits & FITS_ZONED != 0 { .Timestamp { unit: .Microsecond, timezone: .Some("UTC") } }
+    else if fits & FITS_CLOCK != 0 { .Time64 { unit: .Microsecond } }
     else { .Utf8 }
 }
 
@@ -75,21 +79,19 @@ priv fn leading_date(v: [u8]) -> Option<i64> {
     .Some((z * 1461 / 4 - z / 100 + z / 400 + (n * 979 - 2919) / 32 + d).to_i64() - 865_566)
 }
 
-/// Microseconds since 1970 for `YYYY-MM-DD[ T]HH:MM[:SS[.ffffff]]`, and whether a time zone (`Z`,
-/// `+HH`, `+HHMM` or `+HH:MM`) follows, which is then taken into account.
+/// Microseconds since midnight for the `HH:MM[:SS[.ffffff]]` at `at`, and where that ends.
+@inline
 @overflow(wrap)
-priv fn parse_moment(v: [u8]) -> Option<(i64, bool)> {
+priv fn leading_clock(v: [u8], at: u64) -> Option<(i64, u64)> {
     let n = v.len()
-    if n == 10 { return .Some((parse_date(v)? * MICROS_PER_DAY, false)) }
-    if n < 16 || (v[10] != ' ' && v[10] != 'T') || v[13] != ':' { return .None }
-    let day = leading_date(v)?
-    let (h, m) = (two_digits(v, 11), two_digits(v, 14))
+    if n < at + 5 || v[at + 2] != ':' { return .None }
+    let (h, m) = (two_digits(v, at), two_digits(v, at + 3))
     let s: u64 = 0
     let micros: u64 = 0
-    let i: u64 = 16
+    let i = at + 5
     if i + 3 <= n && v[i] == ':' {
-        s = two_digits(v, 17)
-        i = 19
+        s = two_digits(v, i + 1)
+        i += 3
         if i < n && v[i] == '.' {
             i += 1
             let scale: u64 = 100_000
@@ -105,7 +107,25 @@ priv fn parse_moment(v: [u8]) -> Option<(i64, bool)> {
         }
     }
     if h > 23 || m > 59 || s > 59 { return .None }
-    let at = day * MICROS_PER_DAY + ((h * 3600 + m * 60 + s) * 1_000_000 + micros).to_i64()
+    .Some((((h * 3600 + m * 60 + s) * 1_000_000 + micros).to_i64(), i))
+}
+
+/// The time of day that `v` is.
+priv fn parse_clock(v: [u8]) -> Option<i64> {
+    let (micros, end) = leading_clock(v, 0)?
+    if end == v.len() { .Some(micros) } else { .None }
+}
+
+/// Microseconds since 1970 for `YYYY-MM-DD[ T]HH:MM[:SS[.ffffff]]`, and whether a time zone (`Z`,
+/// `+HH`, `+HHMM` or `+HH:MM`) follows, which is then taken into account.
+@overflow(wrap)
+priv fn parse_moment(v: [u8]) -> Option<(i64, bool)> {
+    let n = v.len()
+    if n == 10 { return .Some((parse_date(v)? * MICROS_PER_DAY, false)) }
+    if n < 16 || (v[10] != ' ' && v[10] != 'T') || v[13] != ':' { return .None }
+    let day = leading_date(v)?
+    let (clock, i) = leading_clock(v, 11)?
+    let at = day * MICROS_PER_DAY + clock
     if i == n { return .Some((at, false)) }
     if v[i] == 'Z' && i + 1 == n { return .Some((at, true)) }
     if (v[i] != '+' && v[i] != '-') || i + 3 > n { return .None }
@@ -159,6 +179,11 @@ priv fn parse_column(n: u64, cell: (u64) -> [u8], dt: arrow.DataType) -> Option<
             let v = cell(i)
             if v.len() == 0 { ok[i] = false; continue }
             std.bytes.store_u32_le_slice(mut dst, i * 4, parse_date(v)?.to_i32().to_u32())
+        }
+        .Time64 { .. } => for i in 0..n {
+            let v = cell(i)
+            if v.len() == 0 { ok[i] = false; continue }
+            std.bytes.store_u64_le_slice(mut dst, i * 8, parse_clock(v)?.to_u64())
         }
         .Timestamp { timezone, .. } => {
             let want = timezone is .Some(_)
@@ -216,7 +241,7 @@ priv fn width_of(dt: arrow.DataType) -> Option<u64> {
         .Int8 | .UInt8 => .Some(1),
         .Int16 | .UInt16 => .Some(2),
         .Int32 | .UInt32 | .Float32 | .Date32 => .Some(4),
-        .Int64 | .UInt64 | .Float64 | .Timestamp { unit: .Microsecond, .. } => .Some(8),
+        .Int64 | .UInt64 | .Float64 | .Timestamp { unit: .Microsecond, .. } | .Time64 { unit: .Microsecond } => .Some(8),
         .Decimal128 { .. } => .Some(16),
         _ => .None,
     }

@@ -125,6 +125,17 @@ priv struct Source {
     priv check: Option<Test>,
     /// String columns better read as codes.
     priv coded: Vec<u64>,
+    /// Parts of row groups that are too big to read whole: which, and from and to what row. These are
+    /// numbered on from the last row group, so that anything that takes one can take the other.
+    priv slices: Vec<(u64, u64, u64)> = [],
+}
+
+/// The row group behind a number that may be a slice's, and the rows it stands for. Empty for all of them.
+priv fn slice_of(src: Source, group: u64) -> (u64, Vec<(u64, u64)>) {
+    let whole = src.meta.row_groups.len()
+    if group < whole || group - whole >= src.slices.len() { return (group, []) }
+    let (g, from, to) = src.slices[group - whole]
+    (g, [(from, to)])
 }
 
 /// How to work on each row group of a query separately.
@@ -405,17 +416,20 @@ priv fn read_matching(
 }
 
 priv fn read_found(
-    src: Source, group: u64, wanted: [u64], finished: bool,
+    src: Source, number: u64, wanted: [u64], finished: bool,
 ) -> Found needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+    let (group, slice) = slice_of(src, number)
     let n = (src.meta.row_groups.get_view(group) ?? { fail parquet.Error.InvalidPage }).num_rows.to_u64()
+    if slice.len() > 0 { n = slice[0].1 - slice[0].0 }
     let fields = src.schema.project(wanted)?
     let .Some(t) = src.check else {
-        let got = read_columns(src, group, wanted, !finished, [])?
+        let got = read_columns(src, group, wanted, !finished, slice)?
         return Found { columns: Columns { schema: move fields, arrays: move got.arrays, rows: n }, names: move got.names }
     }
     let used: Vec<u64> = []
     test_columns(t, mut used)
     let near = rows_to_read(t, src.file, src.schema, src.meta, src.meta.row_groups[group])
+    if slice.len() > 0 { near = common_ranges(near, slice) }
     if near.len() == 0 { return no_match(move fields)? }
     let first = read_columns(src, group, used, true, near)?
     // From here on, rows count from the first one that was read.

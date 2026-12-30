@@ -26,7 +26,32 @@ pub fn read_metadata(file: [u8]) -> FileMetaData fails { Error } {
     if !has_parquet_magic(file, 0) { fail .InvalidMagic }
     let footer_len = parse_footer_len(file[file_len - 8..file_len], file_len)?
     let start = file_len - 8 - footer_len
-    parse_file_metadata(file[start..start + footer_len])?
+    let meta = parse_file_metadata(file[start..start + footer_len])?
+    if for l in meta.leaves { if l.logical is .Timestamp { utc: true, .. } { break true } } else { false } { name_zones(mut meta) }
+    meta
+}
+
+/// Parquet itself only knows whether a timestamp has a time zone. Its name is in the Arrow schema that
+/// writers which use Arrow put in the file. Without a sound one, all are UTC.
+priv fn name_zones(mut meta: FileMetaData) {
+    let text: Option<str> = for kv in meta.key_value_metadata { if kv.key == "ARROW:schema" { break kv.value.clone() } } else { .None }
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec_with(text ?? { return }, .Standard, .Lenient)
+    let reader: Option<arrow.StreamReader> = try arrow.StreamReader.new(bytes ?? { return })
+    if reader is .Some(r) {
+        let found: Vec<(u64, str)> = []
+        for c in meta.columns {
+            if r.schema().index_of(c.name) is .Some(i) { find_zones(c, r.schema().fields[i].data_type, mut found) }
+        }
+        for (leaf, zone) in found { if leaf < meta.leaves.len() { meta.leaves[leaf].zone = .Some(zone.clone()) } }
+    }
+}
+
+priv fn find_zones(c: Column, dt: arrow.DataType, mut out: Vec<(u64, str)>) {
+    match c.shape {
+        .Leaf(i) => { if dt is .Timestamp { timezone: .Some(z), .. } { out.push((i, z.clone())) } }
+        .Struct(members) => { if dt is .Struct { fields } { for k in 0..members.len() { if k < fields.len() { find_zones(members[k], fields[k].data_type, mut out) } } } }
+        .List(item) => { if dt is .List { item: f } | .LargeList { item: f } { find_zones(item[0], f.get().data_type, mut out) } }
+    }
 }
 
 /// The Arrow field a Parquet column decodes to. Maps become lists of key and value structs.
@@ -51,24 +76,25 @@ priv fn member_fields(meta: FileMetaData, cs: [Column]) -> Vec<arrow.Field> fail
 /// The Arrow type a leaf column decodes to.
 pub fn arrow_type(leaf: LeafColumn) -> arrow.DataType fails { Error } {
     let unsupported = Error.UnsupportedType { code: physical_type_code(leaf.phys_type) }
-    if leaf.logical is .Null { return .Null }
-    if leaf.logical is .Decimal { precision, scale } {
+    let logical: Logical = if leaf.logical is .Unsupported { .Plain } else { leaf.logical }
+    if logical is .Null { return .Null }
+    if logical is .Decimal { precision, scale } {
         if precision < 1 || precision > 38 || scale < 0 || scale > precision { fail unsupported }
-        if leaf.phys_type is .Int32 | .Int64 | .ByteArray || (leaf.phys_type is .FixedLenByteArray && leaf.type_length >= 1 && leaf.type_length <= 16) {
+        if leaf.phys_type is .Int32 | .Int64 | .ByteArray || (leaf.phys_type is .FixedLenByteArray && leaf.type_length >= 1) {
             return .Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() }
         }
         fail unsupported
     }
     match leaf.phys_type {
-        .Boolean if leaf.logical is .Plain => .Boolean,
-        .Float if leaf.logical is .Plain => .Float32,
-        .Double if leaf.logical is .Plain => .Float64,
-        .ByteArray => match leaf.logical {
+        .Boolean if logical is .Plain => .Boolean,
+        .Float if logical is .Plain => .Float32,
+        .Double if logical is .Plain => .Float64,
+        .ByteArray => match logical {
             .Text => .Utf8,
             .Plain => .Binary,
             _ => fail unsupported,
         },
-        .Int32 => match leaf.logical {
+        .Int32 => match logical {
             .Plain => .Int32,
             .Date => .Date32,
             .Time(.Millis) => .Time32 { unit: .Millisecond },
@@ -77,20 +103,21 @@ pub fn arrow_type(leaf: LeafColumn) -> arrow.DataType fails { Error } {
             .Integer { bits: 32, signed } => if signed { .Int32 } else { .UInt32 },
             _ => fail unsupported,
         },
-        .Int64 => match leaf.logical {
+        .Int64 => match logical {
             .Plain => .Int64,
             .Time(.Micros) => .Time64 { unit: .Microsecond },
             .Time(.Nanos) => .Time64 { unit: .Nanosecond },
             .Timestamp { unit, utc } => .Timestamp {
                 unit: match unit { .Millis => .Millisecond, .Micros => .Microsecond, .Nanos => .Nanosecond },
-                timezone: if utc { .Some("UTC") } else { .None },
+                timezone: if utc { .Some(leaf.zone.clone() ?? "UTC") } else { .None },
             },
             .Integer { bits: 64, signed } => if signed { .Int64 } else { .UInt64 },
             _ => fail unsupported,
         },
         // The old form of timestamps: nanoseconds of the day, then a day number.
-        .Int96 if leaf.logical is .Plain => .Timestamp { unit: .Nanosecond, timezone: .None },
-        .FixedLenByteArray if leaf.type_length > 0 && (leaf.logical is .Plain | .Uuid) => .FixedSizeBinary { byte_width: leaf.type_length },
+        .Int96 if logical is .Plain => .Timestamp { unit: .Nanosecond, timezone: .None },
+        .FixedLenByteArray if logical is .Float16 && leaf.type_length == 2 => .Float32,
+        .FixedLenByteArray if leaf.type_length > 0 && (logical is .Plain | .Uuid) => .FixedSizeBinary { byte_width: leaf.type_length },
         _ => fail unsupported,
     }
 }
@@ -627,6 +654,8 @@ priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64, coded: bool
     } else if pt == .ByteArray {
         let kind: arrow.BinaryKind = if dt is .Utf8 { .Utf8 } else { .Binary }
         arrow.Array.Binary(arrow.BinaryArray.from_parts(kind, buffer_of(move offsets), buffer_of(move values), move nulls, 0, n)?)
+    } else if dt is .Float32 && pt == .FixedLenByteArray {
+        arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move dt, buffer_of(widen_halves(values[skip..values.len()])), move nulls, 0, n)?)
     } else if pt == .FixedLenByteArray {
         arrow.Array.FixedSizeBinary(arrow.FixedSizeBinaryArray.from_parts(leaf.type_length, buffer_of(move values).into_slice(skip, n * width)?, move nulls, 0, n)?)
     } else {
@@ -657,14 +686,39 @@ priv fn join_int96(src: [u8]) -> Vec<u8> {
     out
 }
 
-/// Sign-extend integers of `width` bytes, at most 16, to 16 little-endian ones.
+/// Half-precision floats as 32-bit ones, which hold them all exactly.
+@overflow(wrap)
+priv fn widen_halves(src: [u8]) -> Vec<u8> {
+    let n = src.len() / 2
+    let out: Vec<u8> = Vec.filled(n * 4, 0)
+    let dst: [u8] = out.slice_mut(0, n * 4)
+    for i in 0..n {
+        let h = std.bytes.load_u16_le(src, i * 2).to_u32()
+        let (sign, power, rest) = ((h >> 15) << 31, (h >> 10) & 31, h & 1023)
+        let bits = if power == 31 { 0x7f80_0000 | (rest << 13) } else if power > 0 { ((power + 112) << 23) | (rest << 13) }
+            // Too small for a leading 1: just a count of 2^-24.
+            else { (rest.to_f32() * 0.000000059604644775390625).to_bits() }
+        std.bytes.store_u32_le_slice(mut dst, i * 4, sign | bits)
+    }
+    out
+}
+
+/// Fail if a big-endian integer doesn't fit in 16 bytes.
+priv fn check_fits(b: [u8], pt: PhysicalType) fails { Error } {
+    if b.len() <= 16 { return }
+    let top = b.len() - 16
+    let fill: u8 = if b[top] >= 128 { 255 } else { 0 }
+    for x in b[0..top] { if x != fill { fail .UnsupportedType { code: physical_type_code(pt) } } }
+}
+
+/// Sign-extend integers of `width` bytes to 16 little-endian ones.
 @overflow(wrap)
 priv fn widen_decimals(src: [u8], width: u64, big_endian: bool) -> Vec<u8> fails { Error } {
-    if width > 16 { fail .UnsupportedType { code: physical_type_code(.FixedLenByteArray) } }
     let n = src.len() / width
     let out: Vec<u8> = Vec.filled(n * 16, 0)
     let dst: [u8] = out.slice_mut(0, n * 16)
     for i in 0..n {
+        if width > 16 { check_fits(src[i * width..(i + 1) * width], .FixedLenByteArray)? }
         let (lo, hi) = if big_endian { load_decimal(src[i * width..(i + 1) * width]) } else {
             let v = if width == 4 { std.bytes.load_i32_le(src, i * 4).to_i64() } else { std.bytes.load_i64_le(src, i * 8) }
             (v.to_u64(), (v >> 63).to_u64())
@@ -683,7 +737,7 @@ priv fn join_decimals(ends: [u8], src: [u8]) -> Vec<u8> fails { Error } {
     for i in 0..n {
         let from = std.bytes.load_u32_le(ends, i * 4).to_u64()
         let to = std.bytes.load_u32_le(ends, i * 4 + 4).to_u64()
-        if to - from > 16 { fail .UnsupportedType { code: physical_type_code(.ByteArray) } }
+        check_fits(src[from..to], .ByteArray)?
         let (lo, hi) = load_decimal(src[from..to])
         std.bytes.store_u64_le_slice(mut dst, i * 16, lo)
         std.bytes.store_u64_le_slice(mut dst, i * 16 + 8, hi)
@@ -691,7 +745,7 @@ priv fn join_decimals(ends: [u8], src: [u8]) -> Vec<u8> fails { Error } {
     out
 }
 
-/// A big-endian integer of at most 16 bytes, as its low and high half.
+/// The last 16 bytes of a big-endian integer, as its low and high half.
 @inline(always)
 @overflow(wrap)
 pub fn load_decimal(b: [u8]) -> (u64, u64) {

@@ -8,7 +8,7 @@ pub struct CsvOptions {
     /// The columns to read, in this order. Empty reads them all.
     pub columns: Vec<str> = []
     /// Types for columns that shouldn't be worked out from their values, such as postcodes: any
-    /// integer, float, decimal, `Utf8`, `Boolean`, `Date32`, or `Timestamp` in microseconds.
+    /// integer, float, decimal, `Utf8`, `Boolean`, `Date32`, or `Time64` or `Timestamp` in microseconds.
     pub types: Vec<(str, arrow.DataType)> = []
 }
 
@@ -18,14 +18,28 @@ priv const PIECE: u64 = 1 << 20
 /// Read a CSV file as record batches of about a megabyte of text each.
 ///
 /// Fields may be quoted with `"`, and `""` in a quoted field is a quote. Lines end with `\n` or
-/// `\r\n`, and blank ones are skipped if there's more than one column. An empty field is null, and a
-/// quoted empty one is an empty string.
+/// `\r\n`, or just `\r`, and blank ones are skipped if there's more than one column. An empty field is null, and a
+/// quoted empty one is an empty string. In a field that isn't quoted, a quote is just a quote.
 ///
 /// Each column gets the narrowest type that fits all its values: `Boolean`, `Int64`, `Float64`,
-/// `Date32`, `Timestamp` in microseconds, or else `Utf8`.
+/// `Date32`, `Time64` or `Timestamp` in microseconds, or else `Utf8`.
 pub fn read_csv(file: [u8], options: CsvOptions = CsvOptions {}) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
-    let p = plan_csv(file, options)?
-    let (cuts, delimiter, width, picked) = (p.cuts.clone(), p.delimiter, p.width, p.picked.clone())
+    let p = plan_csv(file, options, false)?
+    let out = csv_all(file, mut p) catch {
+        Error.InvalidCsv { offset } => {
+            if p.how.careful { fail Error.InvalidCsv { offset } }
+            p = plan_csv(file, options, true)?
+            csv_all(file, mut p)?
+        }
+        e => fail e,
+    }
+    if out.is_empty() { out.push(arrow.RecordBatch.new_empty(csv_schema(p))?) }
+    out
+}
+
+/// Every row that there is.
+priv fn csv_all(file: [u8], mut p: CsvPlan) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let (cuts, delimiter, width, picked) = (p.cuts.clone(), p.how, p.width, p.picked.clone())
     let pieces = parse_pieces(file, cuts, delimiter, width, picked, p.types)
     // Columns with a value that the sample didn't foresee are read again.
     let misfits = misfits_in(pieces, p, 0)?
@@ -46,16 +60,25 @@ pub fn read_csv(file: [u8], options: CsvOptions = CsvOptions {}) -> Vec<arrow.Re
         for i in 0..misfits.len() { pieces[k].cols[misfits[i]] = std.mem.replace(mut cols[i], .None) }
         k += 1
     }
-    let out = csv_rows(move pieces, p)?
-    if out.is_empty() { out.push(arrow.RecordBatch.new_empty(csv_schema(p))?) }
-    out
+    csv_rows(move pieces, p)?
+}
+
+/// What separates cells, and how to find them.
+@derive(Copy)
+priv struct Dialect {
+    priv byte: u8,
+    /// Go byte by byte, which also takes quotes inside of a cell that doesn't start with one, and
+    /// lines that end with just `\r`. Much slower, so only for files that turn out to need it.
+    priv careful: bool,
 }
 
 /// How to read a CSV file.
 priv struct CsvPlan {
     /// Where the pieces start, and the last one ends.
     priv cuts: Vec<u64>,
-    priv delimiter: u8,
+    priv how: Dialect,
+    /// To plan again.
+    priv options: CsvOptions,
     priv width: u64,
     priv picked: Vec<u64>,
     priv names: Vec<str>,
@@ -95,25 +118,43 @@ priv fn csv_rows(move pieces: Vec<Piece>, p: CsvPlan) -> Vec<arrow.RecordBatch> 
 }
 
 /// Read pieces `from..to`. If a value isn't of its column's type, corrects the types after a look at
-/// the whole file and gives `None`. That can only happen once.
+/// the whole file and gives `None`. So it does if the file has to be read with more care. Each can
+/// only happen once.
 priv fn csv_part(
     file: [u8], mut p: CsvPlan, from: u64, to: u64,
 ) -> Option<Vec<arrow.RecordBatch>> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
-    let pieces = parse_pieces(file, p.cuts[from..to + 1], p.delimiter, p.width, p.picked, p.types)
-    if misfits_in(pieces, p, from)?.len() == 0 { return .Some(csv_rows(move pieces, p)?) }
+    let pieces = parse_pieces(file, p.cuts[from..to + 1], p.how, p.width, p.picked, p.types)
+    let misfits = misfits_in(pieces, p, from) catch {
+        Error.InvalidCsv { offset } => {
+            if p.how.careful { fail Error.InvalidCsv { offset } }
+            p = plan_csv(file, p.options, true)?
+            return .None
+        }
+        e => fail e,
+    }
+    if misfits.len() == 0 { return .Some(csv_rows(move pieces, p)?) }
     let open: Vec<u64> = []
     for i in 0..p.picked.len() { if !p.given[i] { open.push(i) } }
-    refit(file, p.cuts, p.delimiter, p.width, p.picked, open, mut p.types)
+    refit(file, p.cuts, p.how, p.width, p.picked, open, mut p.types)
     .None
 }
 
-priv fn plan_csv(file: [u8], options: CsvOptions) -> CsvPlan needs { std.tasks.Tasks } fails { Error } {
-    let delimiter = options.delimiter
+priv fn plan_csv(file: [u8], options: CsvOptions, careful: bool) -> CsvPlan needs { std.tasks.Tasks } fails { Error } {
+    let delimiter = Dialect { byte: options.delimiter, careful }
+    let again = CsvOptions { delimiter: options.delimiter, header: options.header, columns: options.columns.clone(), types: options.types.map { t => (t.0.clone(), t.1.clone()) } }
     let start: u64 = if file.len() >= 3 && file[0] == 0xef && file[1] == 0xbb && file[2] == 0xbf { 3 } else { 0 }
-    if file.len() == start { return CsvPlan { cuts: [start], delimiter, width: 0, picked: [], names: [], types: [], given: [] } }
-    let head_end = row_end(file, start, false)
+    if file.len() == start { return CsvPlan { cuts: [start], how: delimiter, options: move again, width: 0, picked: [], names: [], types: [], given: [] } }
+    let head_end = if careful { careful_row_end(file, start, delimiter.byte) } else { row_end(file, start, false) }
     let head = index_cells(file[start..head_end], delimiter, 0)
-    if head.fault is .Some(at) { fail Error.InvalidCsv { offset: start + at } }
+    if head.fault is .Some(at) {
+        if careful { fail Error.InvalidCsv { offset: start + at } }
+        return plan_csv(file, options, true)?
+    }
+    if !careful {
+        // An old Mac's file is one big line otherwise.
+        let r = std.bytes.find_byte(file, start, head_end, '\r')
+        if r + 1 < head_end && file[r + 1] != '\n' { return plan_csv(file, options, true)? }
+    }
     let width = head.ends.len()
     let names: Vec<str> = []
     for c in 0..width {
@@ -131,7 +172,8 @@ priv fn plan_csv(file: [u8], options: CsvOptions) -> CsvPlan needs { std.tasks.T
     if options.columns.len() == 0 { picked = numbers(width) }
     for want in options.columns { picked.push(names.index_of(want) ?? { fail Error.ColumnNotFound { name: want.clone() } }) }
 
-    let cuts = cut_rows(file, if options.header { head_end } else { start })
+    let from = if options.header { head_end } else { start }
+    let cuts = if careful { cut_with_care(file, from, delimiter.byte) } else { cut_rows(file, from) }
     let guesses = sample_fits(file, cuts, delimiter, width, picked)
     // A sample without values says nothing about a column, so then all of it is looked at.
     let unsure: Vec<u64> = []
@@ -153,14 +195,15 @@ priv fn plan_csv(file: [u8], options: CsvOptions) -> CsvPlan needs { std.tasks.T
     }
     for (name, _) in options.types { if !names.contains(name) { fail Error.ColumnNotFound { name: name.clone() } } }
     refit(file, cuts, delimiter, width, picked, unsure, mut types)
-    CsvPlan { cuts: move cuts, delimiter, width, picked: move picked, names: move names, types: move types, given: move given }
+    CsvPlan { cuts: move cuts, how: delimiter, options: move again, width, picked: move picked, names: move names, types: move types, given: move given }
 }
 
 /// Encode `b` as CSV, with the column names first if `header` is set.
 ///
-/// Nulls are empty and empty strings are `""`. Lists and structs are written as JSON. Binary columns
-/// fail with `UnsupportedType`.
-pub fn write_csv(b: arrow.RecordBatch, delimiter: u8 = ',', header: bool = true) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+/// Nulls are empty and empty strings are `""`. Lists and structs are written as JSON, and
+/// binary values as base64.
+pub fn write_csv(b: arrow.RecordBatch, delimiter: u8 = ',', header: bool = true) -> Vec<u8> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    if as_stored(b, true)? is .Some(x) { return write_csv(x, delimiter, header)? }
     let (first, heads) = csv_heads(b.schema(), delimiter, header)
     rows_text(b, heads, "\n", .Csv(delimiter), first)?
 }
@@ -231,7 +274,8 @@ priv struct Cells {
 
 /// Find the cells of whole rows of `width` cells, or of a single row if that's 0.
 @overflow(wrap)
-priv fn index_cells(data: [u8], delimiter: u8, width: u64) -> Cells {
+priv fn index_cells(data: [u8], delimiter: Dialect, width: u64) -> Cells {
+    if delimiter.careful { return index_with_care(data, delimiter.byte, width) }
     let n = data.len()
     let ends: Vec<u32> = Vec.filled(n / 8 + 128, 0)
     let count: u64 = 0
@@ -246,7 +290,7 @@ priv fn index_cells(data: [u8], delimiter: u8, width: u64) -> Cells {
         let live = if base + 64 <= n { std.u64.MAX } else { (1u64 << (n - base)) - 1 }
         let quote = (v == '"').bitmask() & live
         let lines = (v == '\n').bitmask() & live
-        let seps = ((v == delimiter).bitmask() & live) | lines
+        let seps = ((v == delimiter.byte).bitmask() & live) | lines
         if quote | inside | after_close != 0 {
             // Every other quote opens a field. A closing one that's followed by an opening one is `""`.
             let q = quote ^ (quote << 1)
@@ -292,7 +336,77 @@ priv fn index_cells(data: [u8], delimiter: u8, width: u64) -> Cells {
         row_ends.push(count.to_u32())
     }
     ends.truncate(count)
+    settle_rows(data, move ends, move row_ends, width)
+}
 
+/// Where the cell that starts at `at` ends, going byte by byte. `None` if its quotes make no sense.
+@overflow(wrap)
+priv fn careful_cell_end(data: [u8], at: u64, delimiter: u8) -> Option<u64> {
+    let i = at
+    if i < data.len() && data[i] == '"' {
+        loop {
+            i = std.bytes.find_byte(data, i + 1, data.len(), '"')
+            if i == data.len() { return .None }
+            i += 1
+            if i == data.len() || data[i] != '"' { break }
+        }
+        return if i == data.len() || data[i] == delimiter || data[i] == '\n' || data[i] == '\r' { .Some(i) } else { .None }
+    }
+    while i < data.len() && data[i] != delimiter && data[i] != '\n' && data[i] != '\r' { i += 1 }
+    .Some(i)
+}
+
+/// Where the row that starts at `at` ends, after its newline.
+@overflow(wrap)
+priv fn careful_row_end(data: [u8], at: u64, delimiter: u8) -> u64 {
+    let i = at
+    loop {
+        // The mistake shows again when the cells are looked for.
+        i = careful_cell_end(data, i, delimiter) ?? { return data.len() }
+        if i == data.len() { return i }
+        i += 1
+        if data[i - 1] == '\n' { return i }
+        if data[i - 1] == '\r' { return if i < data.len() && data[i] == '\n' { i + 1 } else { i } }
+    }
+}
+
+/// [[cut_rows]], going byte by byte.
+// ponytail: on one core. Files like this are rare.
+priv fn cut_with_care(data: [u8], start: u64, delimiter: u8) -> Vec<u64> {
+    let cuts: Vec<u64> = [start]
+    let at = start
+    while at < data.len() {
+        at = careful_row_end(data, at, delimiter)
+        if at - cuts[cuts.len() - 1] >= PIECE && at < data.len() { cuts.push(at) }
+    }
+    cuts.push(data.len())
+    cuts
+}
+
+/// [[index_cells]], going byte by byte.
+@overflow(wrap)
+priv fn index_with_care(data: [u8], delimiter: u8, width: u64) -> Cells {
+    let ends: Vec<u32> = []
+    let row_ends: Vec<u32> = []
+    let at: u64 = 0
+    while at < data.len() {
+        loop {
+            let i = careful_cell_end(data, at, delimiter) ?? { return Cells { ends: [], rows: [], fault: .Some(at) } }
+            let ends_row = i == data.len() || data[i] != delimiter
+            // Like the quick way, count a `\r\n` from its `\n`.
+            if i + 1 < data.len() && data[i] == '\r' && data[i + 1] == '\n' { i += 1 }
+            ends.push(i.to_u32())
+            at = i + 1
+            if ends_row { break }
+        }
+        row_ends.push(ends.len().to_u32())
+    }
+    settle_rows(data, move ends, move row_ends, width)
+}
+
+/// Check that every row has `width` cells, and leave out blank lines.
+@overflow(wrap)
+priv fn settle_rows(data: [u8], move ends: Vec<u32>, move row_ends: Vec<u32>, width: u64) -> Cells {
     let rows: Vec<u32> = Vec.with_capacity(row_ends.len())
     let regular = true
     let from: u64 = 0
@@ -362,7 +476,7 @@ priv fn push_unquoted(v: [u8], mut out: Vec<u8>) {
 priv const NOTHING_SEEN: u8 = 255
 
 /// What all values of each picked column in `data` could be read as.
-priv fn fits_in(data: [u8], delimiter: u8, width: u64, picked: [u64]) -> Vec<u8> {
+priv fn fits_in(data: [u8], delimiter: Dialect, width: u64, picked: [u64]) -> Vec<u8> {
     let at = index_cells(data, delimiter, width)
     let out: Vec<u8> = []
     for c in picked {
@@ -378,14 +492,14 @@ priv fn fits_in(data: [u8], delimiter: u8, width: u64, picked: [u64]) -> Vec<u8>
 }
 
 /// [[fits_in]] for a thousand rows at the start and a few from all over.
-priv fn sample_fits(file: [u8], cuts: [u64], delimiter: u8, width: u64, picked: [u64]) -> Vec<u8> {
+priv fn sample_fits(file: [u8], cuts: [u64], delimiter: Dialect, width: u64, picked: [u64]) -> Vec<u8> {
     let out: Vec<u8> = Vec.filled(picked.len(), NOTHING_SEEN)
     let count = cuts.len() - 1
     let step = count / 16 + 1
     let k: u64 = 0
     while k < count {
         let end = cuts[k]
-        for _ in 0..(if k == 0 { 1000u64 } else { 60 }) { if end < cuts[k + 1] { end = row_end(file, end, false) } }
+        for _ in 0..(if k == 0 { 1000u64 } else { 60 }) { if end < cuts[k + 1] { end = if delimiter.careful { careful_row_end(file, end, delimiter.byte) } else { row_end(file, end, false) } } }
         let fits = fits_in(file[cuts[k]..end], delimiter, width, picked)
         for i in 0..picked.len() { out[i] &= fits[i] }
         k += step
@@ -395,7 +509,7 @@ priv fn sample_fits(file: [u8], cuts: [u64], delimiter: u8, width: u64, picked: 
 
 /// Set the types of some of the picked columns by looking at all their values.
 priv fn refit(
-    file: [u8], cuts: [u64], delimiter: u8, width: u64, picked: [u64], which: [u64], mut types: Vec<arrow.DataType>,
+    file: [u8], cuts: [u64], delimiter: Dialect, width: u64, picked: [u64], which: [u64], mut types: Vec<arrow.DataType>,
 ) needs { std.tasks.Tasks } {
     if which.len() == 0 { return }
     let some: Vec<u64> = []
@@ -416,12 +530,12 @@ priv struct Piece {
 }
 
 priv fn parse_pieces(
-    file: [u8], cuts: [u64], delimiter: u8, width: u64, picked: [u64], types: [arrow.DataType],
+    file: [u8], cuts: [u64], delimiter: Dialect, width: u64, picked: [u64], types: [arrow.DataType],
 ) -> Vec<Piece> needs { std.tasks.Tasks } {
     std.tasks.par_map_dynamic(numbers(cuts.len() - 1), 1) { k => parse_piece(file[cuts[k]..cuts[k + 1]], delimiter, width, picked, types) }
 }
 
-priv fn parse_piece(data: [u8], delimiter: u8, width: u64, picked: [u64], types: [arrow.DataType]) -> Piece {
+priv fn parse_piece(data: [u8], delimiter: Dialect, width: u64, picked: [u64], types: [arrow.DataType]) -> Piece {
     // A piece this large can only be one enormous quoted field.
     if data.len() > std.i32.MAX.to_u64() { return Piece { rows: 0, cols: [], fault: .Some(0) } }
     std.bytes.validate_utf8(data) catch { e => return Piece { rows: 0, cols: [], fault: .Some(e.at) } }

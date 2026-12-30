@@ -6,7 +6,7 @@ pub struct StreamOptions {
     /// About how many bytes of memory to use. 0 works it out: half of what a Linux
     /// machine or container has, and elsewhere 512 MiB for every core.
     ///
-    /// A row group is always read whole, so files with huge ones can need more.
+    /// Nested columns are read a whole row group at a time, so files with huge ones can need more.
     pub memory: u64 = 0,
     /// Where to put temporary files. They can take as much space as the uncompressed columns that a
     /// query uses. Pick a real disk: on some Linux systems `/tmp` is memory. Empty means `/var/tmp`, or
@@ -51,14 +51,15 @@ pub fn query_each(
     for j in options.joins { for name in j.left_on { source.coded.retain { i => source.schema.fields[i].name != name } } }
     let scan = Scan { groups: [], next: 0 }
     let rows: u64 = 0
+    let total: u64 = 0
     for g in 0..source.meta.row_groups.len() {
         let group = source.meta.row_groups.get_view(g) ?? { fail parquet.Error.InvalidPage }
         if source.check is .Some(t) { if !may_match(t, source.schema, source.meta, group) { continue } }
         rows += group.num_rows.to_u64()
-        scan.groups.push((g, group_size(group, source.meta, source.check, wanted)))
+        let size = group_size(group, source.meta, source.check, wanted)
+        total += size
+        add_group(mut scan, mut source, g, group.num_rows.to_u64(), size, share)
     }
-    let total: u64 = 0
-    for g in scan.groups { total += g.1 }
 
     if sides.len() == 0 {
         // A few rows per row group are never too many, and neither is a small file.
@@ -174,6 +175,18 @@ priv fn first_number(text: [u8]) -> Option<u64> {
 priv struct Scan {
     priv groups: Vec<(u64, u64)>,
     priv next: u64,
+}
+
+/// Add a row group of about `size` bytes, in slices if that's more than `share`. A slice can pass over the
+/// pages before it without unpacking them.
+priv fn add_group(mut s: Scan, mut src: Source, group: u64, rows: u64, size: u64, share: u64) needs { std.tasks.Tasks } {
+    if size <= share || rows < 2 { return s.groups.push((group, size)) }
+    // Small enough for every core to have one.
+    let count = std.num.min((size * std.tasks.Tasks.width() + share - 1) / share, rows)
+    for k in 0..count {
+        src.slices.push((group, rows * k / count, rows * (k + 1) / count))
+        s.groups.push((src.meta.row_groups.len() + src.slices.len() - 1, size / count))
+    }
 }
 
 /// As many row groups as go together in `share` bytes, and at least one.
@@ -321,7 +334,7 @@ priv fn load_side(
         rows += group.num_rows.to_u64()
         let size = group_size(group, source.meta, source.check, wanted)
         total += size
-        scan.groups.push((g, size))
+        add_group(mut scan, mut source, g, group.num_rows.to_u64(), size, share)
     }
     let empty = arrow.RecordBatch.new_empty(source.schema.project(wanted)?)?
     let out = Joining { whole: .None, empty: move empty }
