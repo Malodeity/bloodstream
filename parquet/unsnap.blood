@@ -1,0 +1,158 @@
+/// Unpacks raw Snappy blocks.
+///
+/// The fast loop works the way Google's `DecompressBranchless` does (Snappy 1.2.2, snappy.cc, Copyright 2005 and
+/// onwards Google Inc., see LICENSE-SNAPPY). Every copy waits until the next tag is known, so that the processor
+/// needn't wait for it, and nearly nothing depends on guessing what kind of tag comes next.
+///
+/// That takes one place to copy from, be it input or output. So the input goes in the same buffer as the output,
+/// at its very end, and the output grows towards it over input that's done with.
+namespace bloodstream.parquet
+
+/// For each tag, its length minus the part of the distance that's in the tag. The low byte is the length.
+/// Literals get a distance of 256, which they don't have, so that only copies that overlap give more than 0
+/// once the rest of the distance is taken off. So do odd ones, with a length of 255: long literals and
+/// distances of four bytes.
+priv struct TagTable {
+    /// Those below 0 wrap around.
+    priv of: [u64; 256]
+}
+
+@overflow(wrap)
+priv fn TagTable.build() -> TagTable {
+    let of = [255u64; 256]
+    for t in 0..256 {
+        if t & 3 == 0 && t < 240 { of[t] = (t >> 2) + 1 - 256 }
+        if t & 3 == 1 { of[t] = ((t >> 2) & 7) + 4 - (t >> 5) * 256 }
+        if t & 3 == 2 { of[t] = (t >> 2) + 1 }
+    }
+    TagTable { of }
+}
+
+priv const TAGS: TagTable = TagTable.build()
+
+/// How far apart output and input stay in the fast loop, and how far it stays from the end.
+priv const UNSNAP_GAP: u64 = 256
+
+/// Unpack `src`, whose blocks start after `head` bytes, into the first `size` bytes of `out`. `false` if it
+/// doesn't hold exactly that many.
+@overflow(wrap)
+priv fn unsnap(src: [u8], head: u64, size: u64, mut out: Vec<u8>) -> bool {
+    // With this much to spare, output rarely catches up with input before the end.
+    let all = std.num.max(size, src.len()) + src.len() / 32 + UNSNAP_GAP * 2
+    out.resize_u8(all, 0)
+    let buf: [u8] = out.slice_mut(0, all)
+    let base = all - src.len()
+    let _ = std.slice.copy_bytes(mut buf[base..all], src)
+    let ip = base + head
+    let at: u64 = 0
+    while ip < all {
+        let (i, o) = unsnap_fast(mut buf, ip, at)
+        ip = i
+        at = o
+        // Then one tag with care, going by the input that nothing was written over.
+        let k = ip - base
+        if k >= src.len() || at > size { return false }
+        let tag = src[k].to_u64()
+        k += 1
+        let kind = tag & 3
+        let len = (tag >> 2) + 1
+        let extra: u64 = if kind == 3 { 4 } else { kind }
+        if kind == 0 && len > 60 { extra = len - 60 }
+        if extra > src.len() - k { return false }
+        let more: u64 = 0
+        for i in 0..extra { more |= src[k + i].to_u64() << (i * 8) }
+        k += extra
+        if kind == 0 {
+            if len > 60 { len = more + 1 }
+            if len > src.len() - k || len > size - at { return false }
+            let _ = std.slice.copy_bytes(mut buf[at..at + len], src[k..k + len])
+            k += len
+        } else {
+            if kind == 1 {
+                len = ((tag >> 2) & 7) + 4
+                more |= tag >> 5 << 8
+            }
+            if more == 0 || more > at || len > size - at { return false }
+            for i in 0..len { buf[at + i] = buf[at - more + i] }
+        }
+        at += len
+        ip = base + k
+    }
+    if at != size { return false }
+    out.truncate(size)
+    true
+}
+
+/// Handle tags from `ip` on until something odd comes up, or an end is near. Returns where input and output
+/// got to.
+@overflow(wrap)
+priv fn unsnap_fast(mut buf: [u8], from_ip: u64, from_at: u64) -> (u64, u64) {
+    let n = buf.len()
+    let ip = from_ip
+    let at = from_at
+    if n < UNSNAP_GAP * 2 || ip > n - UNSNAP_GAP || at + UNSNAP_GAP > ip { return (ip, at) }
+    let ends = n - UNSNAP_GAP
+    let table: [u64] = TAGS.of
+    // The copy that's waiting.
+    let from: u64 = at
+    let due: u64 = 0
+    let tag = buf[ip].to_u64()
+    ip += 1
+    while ip <= ends && at + due + UNSNAP_GAP <= ip {
+        let was = ip
+        let entry = table[tag & 255]
+        let kind = tag & 3
+        let step = if kind == 0 { (tag >> 2) + 1 } else { kind }
+        let rest = std.bytes.load_u32_le(buf, was).to_u64() & (0x0000_ffff_00ff_0000 >> (kind * 16)) & 0xffff
+        let len = entry & 255
+        let start = at + due + (entry - rest) - len
+        if (rest - entry) >> 63 == 1 {
+            // It overlaps itself, or is odd.
+            let back = len - (entry - rest)
+            if len == 255 || back == 0 || back > at + due { break }
+            copy_64(mut buf, from, at, due)
+            at += due
+            due = 0
+            from = at
+            let src = at - back
+            let far = back
+            if back < 16 {
+                for k in 0..16 { buf[at + k] = buf[src + k] }
+                far = back * (16 / back + 1)
+            } else { copy_16(mut buf, src, at) }
+            copy_16(mut buf, at + 16 - far, at + 16)
+            copy_16(mut buf, at + 32 - far, at + 32)
+            copy_16(mut buf, at + 48 - far, at + 48)
+            at += len
+            from = at
+            tag = buf[ip + step].to_u64()
+            ip += step + 1
+            continue
+        }
+        let next = if kind == 0 { was } else { start }
+        // Before the start of the output, which wraps around.
+        if next > ends { break }
+        tag = buf[ip + step].to_u64()
+        ip += step + 1
+        copy_64(mut buf, from, at, due)
+        at += due
+        from = next
+        due = len
+    }
+    copy_64(mut buf, from, at, due)
+    (ip - 1, at + due)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_16(mut buf: [u8], from: u64, at: u64) {
+    std.simd.u8x16.store(std.simd.u8x16.load(buf, from), mut buf, at)
+}
+
+/// 32 bytes, or 64 if `len` is more than that.
+@inline(always)
+@overflow(wrap)
+priv fn copy_64(mut buf: [u8], from: u64, at: u64, len: u64) {
+    std.simd.u8x32.store(std.simd.u8x32.load(buf, from), mut buf, at)
+    if len > 32 { std.simd.u8x32.store(std.simd.u8x32.load(buf, from + 32), mut buf, at + 32) }
+}

@@ -11,12 +11,12 @@ test "LZ4 the way Hadoop frames it" {
         }
         let out: Vec<u8> = []
         let scratch = std.compress.zstd.DecompressScratch.new()
-        decompress_page_into(.Lz4, file, text.len(), mut scratch, mut out)?
+        decompress_page_into(.Lz4, file, text.len(), true, mut scratch, mut out)?
         assert out == std.slice.to_vec<u8>(text)
         // A bare block, which other old writers used, works too.
-        decompress_page_into(.Lz4, lz4.compress_block(text)?, text.len(), mut scratch, mut out)?
+        decompress_page_into(.Lz4, lz4.compress_block(text)?, text.len(), true, mut scratch, mut out)?
         assert out == std.slice.to_vec<u8>(text)
-        let cut: Option<()> = try decompress_page_into(.Lz4, file[0..file.len() - 1], text.len(), mut scratch, mut out)
+        let cut: Option<()> = try decompress_page_into(.Lz4, file[0..file.len() - 1], text.len(), true, mut scratch, mut out)
         assert cut is .None
     }
 }
@@ -43,4 +43,49 @@ test "old levels with the highest bit first" {
     // 0, 1, 2, 3 and 1 in two bits each
     read_levels([0b0001_1011, 0b0100_0000], .BitPacked, 3, 5, mut tmp, mut out)?
     assert out == [0, 1, 2, 3, 1]
+}
+
+test "unsnap agrees with Blood's own unpacker, on damaged blocks too" {
+    let seed: u64 = 7
+    let out: Vec<u8> = []
+    let hits: u64 = 0
+    for round in 0..240 {
+        // Words from a list that gets longer, runs of one to 40 bytes over and over, and noise.
+        let text: Vec<u8> = []
+        let size = [0u64, 1, 30, 300, 5_000, 140_000][round % 6]
+        while text.len() < size {
+            seed = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 6_364_136_223_846_793_005), 1_442_695_040_888_963_407)
+            let r = seed >> 33
+            match r % 4 {
+                0 => { for k in 0..r / 4 % 90 { text.push((r / 400 % (1 + k % (1 + r / 7 % 40)) + 60).to_u8()) } },
+                1 => { for k in 0..r / 4 % 70 { text.push(std.u64.wrapping_mul(r + k, 0x9e37_79b9_7f4a_7c15).leading_zeros().to_u8() ^ (r >> (k % 23) & 255).to_u8()) } },
+                _ => { text.push_bytes("word ${r / 4 % (10 + round * 5)}, ") },
+            }
+        }
+        let packed = snappy.compress(text)?
+        let times: u64 = if size > 5_000 { 12 } else { 40 }
+        for damage in 0..times {
+            let block = packed.clone()
+            if damage > 0 {
+                seed = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 6_364_136_223_846_793_005), 1_442_695_040_888_963_407)
+                let r = seed >> 33
+                if damage % 5 == 0 { block.truncate(r % (block.len() + 1)) }
+                else { block[r % block.len()] = (r >> 20 & 255).to_u8() }
+            }
+            let want: Option<Vec<u8>> = try snappy.decompress(block, 10_000_000)
+            // It's only for blocks with a size that makes sense.
+            let named: Option<u64> = try snappy.uncompressed_length(block)
+            let .Some(n) = named else { continue }
+            if n > 10_000_000 { continue }
+            let head: u64 = 1
+            while block[head - 1] >= 128 { head += 1 }
+            let ok = unsnap(block, head, n, mut out)
+            assert ok == (want is .Some(_))
+            if want is .Some(w) {
+                assert out == w
+                hits += 1
+            }
+        }
+    }
+    assert hits > 300
 }

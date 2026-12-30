@@ -115,14 +115,14 @@ Parquet files use.
 | | `main` | `with-c` |
 |---|---|---|
 | Written in | Blood only | Blood, and one C file |
-| Good for | Nearly everyone | Lots of varied text in Snappy files |
+| Good for | Nearly everyone | Lots of irregular numbers in Snappy files |
 | Also needs | Nothing | `--allow-ffi`, a C compiler, and `bloodstream.parquet.Fast` in `needs` and `provide` |
 
-Why: Blood's own Snappy unpacker is quick, but on varied text Google's method is quicker. It finds the next
-instruction before it finishes the current copy, with fewer branches for the processor to guess wrong. `with-c` has
-that loop, rewritten from Google's C++ in C. On one core of an M1 Pro it unpacked a column of long text at
-3.8 GB/s against 2.6. On regular data Blood's is the faster one: 2.4 GB/s against 1.6 for a column of ids. For
-whole queries, that made `with-c` 1 to 12% faster in four that use text, and 9% slower at reading plain columns.
+Why: Google's method finds the next instruction before it finishes the current copy, with fewer branches for the
+processor to guess wrong. That's quicker on text, and slower on regular data such as a column of ids. `main` uses
+that method for text, rewritten in Blood, and Blood's own unpacker for the rest. `with-c` uses it for everything,
+rewritten in C. On an M1 Pro, `with-c` read columns of irregular numbers up to 15% faster, a column of ids 25%
+slower, and text about as fast.
 
 ```sh
 blood pkg add github:Malodeity/bloodstream --branch with-c --caps=Fs,Scheduler --allow-ffi

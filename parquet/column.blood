@@ -830,6 +830,57 @@ priv fn append_codes_page(
     else { for_each_valid(pp, def_bits) { row, v => std.bytes.store_u32_le_slice(mut dst, row * 4, codes[v]) } }
 }
 
+/// The texts of a plain page that are in `keep`, which counts rows from `base` before this page. The others
+/// come out empty.
+@overflow(wrap)
+priv fn append_some_texts(
+    pp: PreparedPage, pay: [u8], keep: [(u64, u64)], base: u64, def_bits: [u64], mut data: Vec<u8>, mut ends: [u8],
+) fails { Error } {
+    let pos: u64 = 0
+    let row: u64 = 0
+    let near = std.slice.partition_point(keep, { r => r.1 <= base })
+    while row < pp.num_values {
+        let from = if near < keep.len() { std.num.clamp(keep[near].0, base + row, base + pp.num_values) - base } else { pp.num_values }
+        let to = if near < keep.len() { std.num.min(keep[near].1 - base, pp.num_values) } else { from }
+        // Hop over those in between, from length to length.
+        let hops = if pp.all_valid { from - row } else { ones_between(def_bits, row, from) }
+        for _ in 0..hops {
+            if pos + 4 > pay.len() { fail Error.Truncated }
+            pos += 4 + std.bytes.load_u32_le(pay, pos).to_u64()
+        }
+        let at = data.len().to_u32()
+        for i in row..from { std.bytes.store_u32_le_slice(mut ends, i * 4, at) }
+        for i in from..to {
+            if pp.all_valid || def_bits[i >> 6] >> (i & 63) & 1 == 1 {
+                if pos + 4 > pay.len() { fail Error.Truncated }
+                let len = std.bytes.load_u32_le(pay, pos).to_u64()
+                pos += 4
+                if len > pay.len() - pos { fail Error.Truncated }
+                data.push_bytes(pay[pos..pos + len])
+                pos += len
+            }
+            std.bytes.store_u32_le_slice(mut ends, i * 4, data.len().to_u32())
+        }
+        row = to
+        near += 1
+    }
+    if pos > pay.len() { fail Error.Truncated }
+}
+
+/// How many of bits `from..to` are set.
+@overflow(wrap)
+priv fn ones_between(bits: [u64], from: u64, to: u64) -> u64 {
+    if from >= to { return 0 }
+    let total: u64 = 0
+    for w in from >> 6..(to + 63) >> 6 {
+        let word = bits[w]
+        if w == from >> 6 { word &= std.u64.MAX << (from & 63) }
+        if w == to >> 6 { word &= (1 << (to & 63)) - 1 }
+        total += popcount64(word)
+    }
+    total
+}
+
 priv fn append_bytes_page(
     pp: PreparedPage,
     pay: [u8],
@@ -853,26 +904,18 @@ priv fn append_bytes_page(
         if pp.non_null > pay.len() / 4 { fail .Truncated }
         let end = at + pay.len() - pp.non_null * 4
         if end > 2_147_483_647 { fail .SizeLimit }
+        if keep.len() > 1 { return append_some_texts(pp, pay, keep, base, def_bits, mut data, mut ends)? }
         data.resize_u8(end, 0)
         let dst: [u8] = data.slice_mut(0, end)
         let pos: u64 = 0
-        // The first range that isn't behind.
-        let near = if keep.len() > 1 { std.slice.partition_point(keep, { r => r.1 <= base }) } else { 0 }
         for_each_valid(pp, def_bits) { row, _ =>
             for i in next..row { std.bytes.store_u32_le_slice(mut ends, i * 4, at.to_u32()) }
             if pos + 4 > pay.len() { fail Error.Truncated }
             let len = std.bytes.load_u32_le(pay, pos).to_u64()
             pos += 4
             if len > pay.len() - pos || len > end - at { fail Error.Truncated }
-            let wanted = true
-            if keep.len() > 1 {
-                while near < keep.len() && keep[near].1 <= base + row { near += 1 }
-                wanted = near < keep.len() && keep[near].0 <= base + row
-            }
-            if wanted {
-                copy_value(pay, pos, len, mut dst, at)
-                at += len
-            }
+            copy_value(pay, pos, len, mut dst, at)
+            at += len
             pos += len
             std.bytes.store_u32_le_slice(mut ends, row * 4, at.to_u32())
             next = row + 1

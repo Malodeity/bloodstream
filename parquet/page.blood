@@ -143,7 +143,7 @@ priv fn load_dictionary_page(
         }
         load_dictionary_payload(pt, width, cnt, body, mut sc)?
     } else {
-        decompress_page_into(codec, body, uncomp, mut sc.zstd, mut sc.dict_buf)?
+        decompress_page_into(codec, body, uncomp, pt == .ByteArray, mut sc.zstd, mut sc.dict_buf)?
         let payload: [u8] = sc.dict_buf.view_of()
         load_dictionary_payload(pt, width, cnt, payload, mut sc)?
     }
@@ -196,7 +196,7 @@ priv fn prepare_data_page(
         let uncomp: u64 = hdr.uncompressed_page_size.to_u64()
         let in_buf: bool = codec != .Uncompressed
         if in_buf {
-            decompress_page_into(codec, body, uncomp, mut sc.zstd, mut sc.page_buf)?
+            decompress_page_into(codec, body, uncomp, leaf.phys_type == .ByteArray, mut sc.zstd, mut sc.page_buf)?
         } else if body.len() != uncomp {
             fail .InvalidPage
         }
@@ -293,7 +293,7 @@ priv fn prepare_data_page(
         let omitted = num_nulls > 0 && non_null == 0 && val_comp.len() == 0 && val_uncomp_len == 0
         let in_buf = h2.is_compressed && codec != .Uncompressed && !omitted
         if in_buf {
-            decompress_page_into(codec, val_comp, val_uncomp_len, mut sc.zstd, mut sc.page_buf)?
+            decompress_page_into(codec, val_comp, val_uncomp_len, leaf.phys_type == .ByteArray, mut sc.zstd, mut sc.page_buf)?
         } else if val_comp.len() != val_uncomp_len {
             fail .InvalidPage
         }
