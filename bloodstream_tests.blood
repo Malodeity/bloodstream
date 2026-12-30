@@ -404,6 +404,29 @@ test "read_table and write_to give the same rows as the pieces do" {
     }
 }
 
+test "text_to_parquet starts over if a late value changes a type" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path = "${temp_base("")}/bloodstream-test-text.parquet"
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let lines: Vec<u8> = []
+        let rows: Vec<u8> = []
+        lines.push_bytes("a,b\n")
+        // Several rounds of pieces on any machine this small, with the odd value where no sample looks.
+        for i in 0..400_000 {
+            let v = if i == 399_990 { "x" } else { "7" }
+            lines.push_bytes("${i},${v}\n")
+            rows.push_bytes("{\"a\":${i},\"b\":\"${v}\"}\n")
+            if i == 200_000 { rows.push_bytes("{\"a\":null,\"c\":[1]}\n") }
+        }
+        assert text_to_parquet(lines, .Csv(CsvOptions {}), path)? == 400_000
+        assert write_json(read_table(std.sys.Fs.read(path)?, [])?)? == write_json(concat(read_csv(lines)?)?)?
+        assert text_to_parquet(rows, .Json([]), path)? == 400_001
+        assert write_json(read_table(std.sys.Fs.read(path)?, [])?)? == write_json(concat(read_json(rows)?)?)?
+        assert text_to_parquet("a,b\n", .Csv(CsvOptions {}), path)? == 0
+        assert read_table(std.sys.Fs.read(path)?, [])?.num_columns() == 2
+    }
+}
+
 test "ranges of rows to read merge, overlap and leave gaps" {
     assert common_ranges([(0, 10), (20, 30)], [(5, 25)]) == [(5, 10), (20, 25)]
     assert common_ranges([(0, 10)], [(10, 20)]).len() == 0

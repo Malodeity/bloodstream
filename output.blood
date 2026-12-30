@@ -123,6 +123,80 @@ priv fn fill_text(
     }
 }
 
+/// A text file to read, and how.
+pub enum Text {
+    Csv(CsvOptions),
+    /// With the columns to read, or none for all of them.
+    Json(Vec<str>),
+}
+
+/// Turn a CSV or JSON file of any size into a Parquet file. Gives how many rows it has.
+///
+/// That's how to query text that doesn't fit in memory: [[query_each]] and [[query_to]] can then read
+/// the new file. Columns and types are those that [[read_csv]] and [[read_json]] give. `file` should
+/// be a memory map (`std.sys.Fs.mmap_ro_os`).
+///
+/// The file only appears at `path` once it's complete, and replaces one that's already there.
+pub fn text_to_parquet(
+    file: [u8], text: Text, path: str, options: WriteOptions = WriteOptions {},
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 420)?
+    let rows = try { fill_from_text(staged, file, text, options)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        }
+    }
+    std.sys.AtomicFile.commit_with(move staged, .None)?
+    rows
+}
+
+priv fn fill_from_text(
+    staged: std.sys.AtomicFile, file: [u8], text: Text, o: WriteOptions,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(std.sys.AtomicFile.temp_path(staged), .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let csv = CsvPlan { cuts: [0], delimiter: ',', width: 0, picked: [], names: [], types: [], given: [] }
+    let json = JsonPlan { columns: [], pieces: [], root: Shape {}, sure: true }
+    match text {
+        .Csv(c) => csv = plan_csv(file, c)?,
+        .Json(columns) => json = plan_json(file, columns)?,
+    }
+    let is_csv = text is .Csv(_)
+    let step = std.tasks.Tasks.width() * 4
+    // Types that turn out wrong are put right, and then it all starts over. Once, so that's two rounds at most.
+    loop {
+        let w = Writer { format: .Parquet(o), least: std.tasks.Tasks.width() }
+        w.waiting.push(arrow.RecordBatch.new_empty(if is_csv { csv_schema(csv) } else { json_schema(json) })?)
+        let count = if is_csv { csv.cuts.len() - 1 } else { json.pieces.len() }
+        let size: u64 = 0
+        let k: u64 = 0
+        let fits = true
+        while k < count && fits {
+            let to = std.num.min(k + step, count)
+            let got = if is_csv { csv_part(file, mut csv, k, to)? } else { json_part(file, mut json, k, to)? }
+            k = to
+            fits = got is .Some(_)
+            let batches = got ?? []
+            for b in move batches {
+                w.held += weigh(b)
+                w.held_rows += b.num_rows()
+                w.waiting.push(move b)
+            }
+            if fits && is_full(w) {
+                let bytes = encode_waiting(mut w, false)?
+                if write_pieces(fd, mut size, bytes) is .Some(e) { fail e }
+            }
+        }
+        if fits {
+            let last = encode_waiting(mut w, true)?
+            if write_pieces(fd, mut size, last) is .Some(e) { fail e }
+            return w.rows
+        }
+        std.sys.Fs.truncate(fd, 0)?
+    }
+}
+
 /// Turn every row group into one of the new file on its own, if the query only picks columns.
 /// That needs no steps, so that no core ever waits.
 priv fn copy_groups(

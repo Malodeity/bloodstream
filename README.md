@@ -88,10 +88,13 @@ Without a `sort`, rows can come in any order once groups or joins spill.
 | `query_each(file, query, options, each)` | The same for files and results bigger than memory, a batch at a time |
 | `query_to(file, query, options, path, format)` | The same, written to a file. Returns the number of rows |
 | `read_parquet(file, columns)` | One batch per row group. Decodes only the columns you name; `[]` means all |
+| `read_table(file, columns)` | The same in one batch, with about half the memory of a `concat` |
 | `read_schema(file)` | The file's Arrow schema, without reading data |
 | `write_parquet(batch, options)` | The bytes of a Parquet file. Snappy unless you pick `Zstd` or `Uncompressed` |
 | `read_csv(file, options)`, `write_csv(batch, delimiter, header)` | CSV. Works out column types unless you give them |
 | `read_json(file, columns)`, `write_json(batch)` | Newline-delimited JSON, or an array of objects when reading |
+| `write_to(batch, path, format)` | Writes a Parquet, CSV or JSON file without holding all its bytes in memory |
+| `text_to_parquet(file, text, path, options)` | Turns a CSV or JSON file of any size into Parquet, for `query_each` and `query_to` |
 | `filter_batch(batch, filter)` | Rows that match. Build filters with `when`, `.All`, `.Any`, `.IsNull` and `.NotNull` |
 | `concat(batches)` | Joins batches end to end |
 | `take(array, rows)`, `take_batch(batch, rows)` | Picks rows by number |
@@ -99,10 +102,10 @@ Without a `sort`, rows can come in any order once groups or joins spill.
 | `group_by(batch, keys, aggs)` | `Count`, `CountRows`, `Sum`, `Mean`, `Min`, `Max` |
 | `join(left, right, left_on, right_on, kind)` | `Inner` or `Left` hash join |
 
-The writers return bytes. Save them with `std.sys.Fs.write_atomic`, for example:
+`write_to` saves a batch straight to a file. The other writers return bytes:
 
 ```blood
-std.sys.Fs.write_atomic("top.parquet", bloodstream.write_parquet(top)?)?
+bloodstream.write_to(top, "top.parquet", .Parquet(bloodstream.WriteOptions {}))?
 ```
 
 ## Rules worth knowing
@@ -123,12 +126,14 @@ std.sys.Fs.write_atomic("top.parquet", bloodstream.write_parquet(top)?)?
   times finer than a microsecond, stay text. Integers too big for 64 bits become floats unless you give a type.
 - **CSV and JSON:** binary columns can't be written.
 - **Checksums:** page CRCs aren't checked, so some corruption inside a page goes unnoticed.
-- **Memory:** only `query_each` and `query_to` handle data that doesn't fit, and only from Parquet. They
-  read whole row groups, so a file with huge ones needs more memory.
+- **Memory:** only `query_each`, `query_to` and `text_to_parquet` handle data that doesn't fit. Queries on big
+  CSV and JSON files go through `text_to_parquet` first. Row groups are read whole, so huge ones need more memory.
 - **Platforms:** tested on macOS (Apple silicon) only. The code compiles for Linux and for Windows on x86-64
   and ARM64, but hasn't been run or timed there. Blood itself calls Windows experimental.
-- **GPU:** not used. Blood's `gpu` package is an interface with a simulator behind it. Metal can be called
-  through Blood's C interface, which nobody has tried here yet. It has no 64-bit floats, so sums of them would differ.
+- **GPU:** not used. Blood's `gpu` package is an interface with a simulator behind it, but Metal can be called
+  through Blood's C interface, which every user of the package would have to allow. In a trial outside Blood on an
+  M1 Pro, the GPU filtered and summed 100 million rows in 5 ms, but a simple group by took 156 ms against 11 ms
+  on the CPU. Metal has no 64-bit floats either, so sums of them would differ.
   More cores and memory are picked up without any setting.
 
 ## Checks
@@ -139,9 +144,10 @@ python3 bench/check.py    # random queries, compared with DuckDB's answers
 python3 bench/bench.py    # every job's time and peak memory next to DuckDB's
 ```
 
-On an M1 Pro with 16 GB, `bloodstream` was faster than DuckDB 2.0.1 in 103 of 106 jobs. It took 2 to 15%
-longer in the other three, which spend much of their time unpacking Snappy. It used less memory in 44, and up to
-five times more in the worst. The data is made up, and DuckDB runs SQL from Python, so try your own.
+On an M1 Pro with 16 GB, `bloodstream` was faster than DuckDB 2.0.1 in 102 of 106 jobs, and took 1 to 16%
+longer in the other four. It used less memory in 63, and up to 2.5 times more in the worst. The Mac counts
+big blocks that a program has freed but not handed back. Without those it used less in 98, and up to 1.5 times
+more. The data is made up, and DuckDB runs SQL from Python, so try your own.
 
 On real data, New York's 19.7 million Uber and Lyft trips of January 2024 (`fhvhv_tripdata_2024-01.parquet`),
 it gave the same answers in all 13 queries tried. It was 3 to 61% faster in 11, level in one, and took 6% longer

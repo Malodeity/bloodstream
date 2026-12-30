@@ -10,41 +10,72 @@ namespace bloodstream
 /// repeats one, the first counts. Values of different kinds end up as text: strings as they are and
 /// anything else as JSON.
 pub fn read_json(file: [u8], columns: [str] = []) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let p = plan_json(file, columns)?
+    let count = p.pieces.len()
+    let out = json_part(file, mut p, 0, count)? ?? {
+        let all = p.pieces.len()
+        json_part(file, mut p, 0, all)? ?? { fail Error.InvalidJson { offset: 0 } }
+    }
+    if out.is_empty() { out.push(arrow.RecordBatch.new_empty(json_schema(p))?) }
+    out
+}
+
+/// How to read a JSON file.
+priv struct JsonPlan {
+    priv columns: Vec<str>,
+    /// The byte ranges in every piece.
+    priv pieces: Vec<Vec<(u64, u64)>>,
+    priv root: Shape,
+    /// Whether `root` is known to be right, and not from a sample.
+    priv sure: bool,
+}
+
+priv fn plan_json(file: [u8], columns: [str]) -> JsonPlan needs { std.tasks.Tasks } fails { Error } {
     let start: u64 = if file.len() >= 3 && file[0] == 0xef && file[1] == 0xbb && file[2] == 0xbf { 3 } else { 0 }
     let first = std.json.skip_ws(file, start)
     let pieces = if first < file.len() && file[first] == '[' { cut_values(file, first, true)? } else { cut_lines(file, start) }
+    let sample = sample_shape(file, pieces)
+    let p = JsonPlan { columns: columns.to_vec(), pieces: move pieces, root: Shape {}, sure: false }
+    if sample is .Some(_) { p.root = sample ?? Shape {} } else { settle_json(file, mut p)? }
+    if !p.sure { for c in columns { if !p.root.names.contains(c) { settle_json(file, mut p)?; break } } }
+    p
+}
 
-    // Guess the types from a sample, and look at everything if that turns out wrong.
-    let root: Shape = sample_shape(file, pieces) ?? look_at_all(file, pieces) ?? {
+/// Get the types from all of the file.
+priv fn settle_json(file: [u8], mut p: JsonPlan) needs { std.tasks.Tasks } fails { Error } {
+    p.root = look_at_all(file, p.pieces) ?? {
         // Objects that don't have a line of their own.
-        pieces = cut_values(file, start, false)?
-        look_at_all(file, pieces) ?? { fail Error.InvalidJson { offset: start } }
+        let start: u64 = if p.pieces.len() > 0 && p.pieces[0].len() > 0 { p.pieces[0][0].0 } else { 0 }
+        p.pieces = cut_values(file, start, false)?
+        look_at_all(file, p.pieces) ?? { fail Error.InvalidJson { offset: start } }
     }
-    let known = true
-    for c in columns { known = known && root.names.contains(c) }
-    let done: Vec<Option<Rows>> = if known { parse_all(file, pieces, struct_fields(root, columns, .Null), columns.len() > 0) } else { [.None] }
-    let ok = true
-    for d in done { ok = ok && d is .Some(_) }
-    if !ok {
-        root = look_at_all(file, pieces) ?? {
-            pieces = cut_values(file, start, false)?
-            look_at_all(file, pieces) ?? { fail Error.InvalidJson { offset: start } }
-        }
-        for c in columns { if !root.names.contains(c) { fail Error.ColumnNotFound { name: c.clone() } } }
-        done = parse_all(file, pieces, struct_fields(root, columns, .Utf8), columns.len() > 0)
-    }
+    p.sure = true
+    for c in p.columns { if !p.root.names.contains(c) { fail Error.ColumnNotFound { name: c.clone() } } }
+}
 
+/// Columns that are always null are text.
+priv fn json_schema(p: JsonPlan) -> arrow.Schema { arrow.Schema.new(struct_fields(p.root, p.columns, .Utf8)) }
+
+/// Read pieces `from..to`. If something isn't of the type that the sample had, corrects the types after
+/// a look at the whole file, which can change the pieces too, and gives `None`.
+priv fn json_part(
+    file: [u8], mut p: JsonPlan, from: u64, to: u64,
+) -> Option<Vec<arrow.RecordBatch>> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    // From a sample, a column without values is read as nulls only, so that any value shows up.
+    let done = parse_all(file, p.pieces[from..to], struct_fields(p.root, p.columns, if p.sure { .Utf8 } else { .Null }), p.columns.len() > 0)
+    let schema = json_schema(p)
     let out: Vec<arrow.RecordBatch> = []
-    // Columns that are always null were read as such, but are text.
-    let schema = arrow.Schema.new(struct_fields(root, columns, .Utf8))
-    let k: u64 = 0
+    let k = from
     for d in move done {
-        let Rows { count, cols } = d ?? { fail Error.InvalidJson { offset: pieces[k][0].0 } }
+        if d is .None && !p.sure {
+            settle_json(file, mut p)?
+            return .None
+        }
+        let Rows { count, cols } = d ?? { fail Error.InvalidJson { offset: p.pieces[k][0].0 } }
         k += 1
         if count > 0 { out.push(arrow.RecordBatch.with_row_count(schema.clone(), move cols, count)?) }
     }
-    if out.is_empty() { out.push(arrow.RecordBatch.new_empty(move schema)?) }
-    out
+    .Some(move out)
 }
 
 /// Encode `b` as newline-delimited JSON, an object for each row.

@@ -24,9 +24,93 @@ priv const PIECE: u64 = 1 << 20
 /// Each column gets the narrowest type that fits all its values: `Boolean`, `Int64`, `Float64`,
 /// `Date32`, `Timestamp` in microseconds, or else `Utf8`.
 pub fn read_csv(file: [u8], options: CsvOptions = CsvOptions {}) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let p = plan_csv(file, options)?
+    let (cuts, delimiter, width, picked) = (p.cuts.clone(), p.delimiter, p.width, p.picked.clone())
+    let pieces = parse_pieces(file, cuts, delimiter, width, picked, p.types)
+    // Columns with a value that the sample didn't foresee are read again.
+    let misfits = misfits_in(pieces, p, 0)?
+    let again: Vec<Piece> = []
+    if misfits.len() > 0 {
+        refit(file, cuts, delimiter, width, picked, misfits, mut p.types)
+        let some: Vec<u64> = []
+        let some_types: Vec<arrow.DataType> = []
+        for i in misfits {
+            some.push(picked[i])
+            some_types.push(p.types[i].clone())
+        }
+        again = parse_pieces(file, cuts, delimiter, width, some, some_types)
+    }
+    let k: u64 = 0
+    for m in move again {
+        let cols = move m.cols
+        for i in 0..misfits.len() { pieces[k].cols[misfits[i]] = std.mem.replace(mut cols[i], .None) }
+        k += 1
+    }
+    let out = csv_rows(move pieces, p)?
+    if out.is_empty() { out.push(arrow.RecordBatch.new_empty(csv_schema(p))?) }
+    out
+}
+
+/// How to read a CSV file.
+priv struct CsvPlan {
+    /// Where the pieces start, and the last one ends.
+    priv cuts: Vec<u64>,
+    priv delimiter: u8,
+    priv width: u64,
+    priv picked: Vec<u64>,
+    priv names: Vec<str>,
+    /// Of the picked columns, and whether the caller chose them.
+    priv types: Vec<arrow.DataType>,
+    priv given: Vec<bool>,
+}
+
+priv fn csv_schema(p: CsvPlan) -> arrow.Schema {
+    let fields: Vec<arrow.Field> = []
+    for i in 0..p.picked.len() { fields.push(arrow.Field.new(p.names[p.picked[i]], p.types[i].clone(), true)) }
+    arrow.Schema.new(move fields)
+}
+
+/// The columns with a value that isn't of their type. `first` is the number of the first piece.
+priv fn misfits_in(pieces: Vec<Piece>, p: CsvPlan, first: u64) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    for k in 0..pieces.len() {
+        if pieces[k].fault is .Some(at) { fail Error.InvalidCsv { offset: p.cuts[first + k] + at } }
+        for i in 0..p.picked.len() { if pieces[k].cols[i] is .None && !out.contains(i) { out.push(i) } }
+    }
+    for i in out { if p.given[i] { fail Error.InvalidValue { column: p.names[p.picked[i]].clone() } } }
+    out
+}
+
+priv fn csv_rows(move pieces: Vec<Piece>, p: CsvPlan) -> Vec<arrow.RecordBatch> fails { Error, arrow.Error } {
+    let schema = csv_schema(p)
+    let out: Vec<arrow.RecordBatch> = []
+    for piece in move pieces {
+        let Piece { rows, cols, .. } = piece
+        if rows == 0 { continue }
+        let whole: Vec<arrow.Array> = []
+        for c in move cols { whole.push(c ?? { fail Error.InvalidValue { column: p.names[p.picked[whole.len()]].clone() } }) }
+        out.push(arrow.RecordBatch.with_row_count(schema.clone(), move whole, rows)?)
+    }
+    out
+}
+
+/// Read pieces `from..to`. If a value isn't of its column's type, corrects the types after a look at
+/// the whole file and gives `None`. That can only happen once.
+priv fn csv_part(
+    file: [u8], mut p: CsvPlan, from: u64, to: u64,
+) -> Option<Vec<arrow.RecordBatch>> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let pieces = parse_pieces(file, p.cuts[from..to + 1], p.delimiter, p.width, p.picked, p.types)
+    if misfits_in(pieces, p, from)?.len() == 0 { return .Some(csv_rows(move pieces, p)?) }
+    let open: Vec<u64> = []
+    for i in 0..p.picked.len() { if !p.given[i] { open.push(i) } }
+    refit(file, p.cuts, p.delimiter, p.width, p.picked, open, mut p.types)
+    .None
+}
+
+priv fn plan_csv(file: [u8], options: CsvOptions) -> CsvPlan needs { std.tasks.Tasks } fails { Error } {
     let delimiter = options.delimiter
     let start: u64 = if file.len() >= 3 && file[0] == 0xef && file[1] == 0xbb && file[2] == 0xbf { 3 } else { 0 }
-    if file.len() == start { return [arrow.RecordBatch.new_empty(arrow.Schema.new([]))?] }
+    if file.len() == start { return CsvPlan { cuts: [start], delimiter, width: 0, picked: [], names: [], types: [], given: [] } }
     let head_end = row_end(file, start, false)
     let head = index_cells(file[start..head_end], delimiter, 0)
     if head.fault is .Some(at) { fail Error.InvalidCsv { offset: start + at } }
@@ -69,43 +153,7 @@ pub fn read_csv(file: [u8], options: CsvOptions = CsvOptions {}) -> Vec<arrow.Re
     }
     for (name, _) in options.types { if !names.contains(name) { fail Error.ColumnNotFound { name: name.clone() } } }
     refit(file, cuts, delimiter, width, picked, unsure, mut types)
-
-    let pieces = parse_pieces(file, cuts, delimiter, width, picked, types)
-    // Columns with a value that the sample didn't foresee are read again.
-    let misfits: Vec<u64> = []
-    for k in 0..pieces.len() {
-        if pieces[k].fault is .Some(at) { fail Error.InvalidCsv { offset: cuts[k] + at } }
-        for i in 0..picked.len() { if pieces[k].cols[i] is .None && !misfits.contains(i) { misfits.push(i) } }
-    }
-    let again: Vec<Piece> = []
-    if misfits.len() > 0 {
-        for i in misfits { if given[i] { fail Error.InvalidValue { column: names[picked[i]].clone() } } }
-        refit(file, cuts, delimiter, width, picked, misfits, mut types)
-        let some: Vec<u64> = []
-        let some_types: Vec<arrow.DataType> = []
-        for i in misfits {
-            some.push(picked[i])
-            some_types.push(types[i].clone())
-        }
-        again = parse_pieces(file, cuts, delimiter, width, some, some_types)
-    }
-
-    let fields: Vec<arrow.Field> = []
-    for i in 0..picked.len() { fields.push(arrow.Field.new(names[picked[i]], types[i].clone(), true)) }
-    let schema = arrow.Schema.new(move fields)
-    let out: Vec<arrow.RecordBatch> = []
-    let k: u64 = 0
-    for piece in move pieces {
-        let Piece { rows, cols, .. } = piece
-        for m in 0..misfits.len() { cols[misfits[m]] = std.mem.replace(mut again[k].cols[m], .None) }
-        k += 1
-        if rows == 0 { continue }
-        let whole: Vec<arrow.Array> = []
-        for c in move cols { whole.push(c ?? { fail Error.InvalidValue { column: names[picked[whole.len()]].clone() } }) }
-        out.push(arrow.RecordBatch.with_row_count(schema.clone(), move whole, rows)?)
-    }
-    if out.is_empty() { out.push(arrow.RecordBatch.new_empty(move schema)?) }
-    out
+    CsvPlan { cuts: move cuts, delimiter, width, picked: move picked, names: move names, types: move types, given: move given }
 }
 
 /// Encode `b` as CSV, with the column names first if `header` is set.
