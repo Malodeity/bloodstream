@@ -6,4 +6,8 @@ Package {
     caps: [.Fs, .Scheduler]
     test_caps: [.Clock, .Stdio]
     deps: [Dep { name: "arrow", source: .Blood }, Dep { name: "snappy", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["bloodstream_unsnap"]
+        common: Link { c_sources: ["unsnap/unsnap.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+    }
 }

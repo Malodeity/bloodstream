@@ -47,7 +47,7 @@ pub fn query_batch(b: arrow.RecordBatch, q: Query) -> arrow.RecordBatch needs { 
 ///
 /// Only the columns the query uses are decoded. Row groups that can't hold a matching row, going by
 /// the file's own statistics, are skipped, and the rest decode the filter's columns first.
-pub fn query(file: [u8], q: Query) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+pub fn query(file: [u8], q: Query) -> arrow.RecordBatch needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let meta = parquet.read_metadata(file)?
     let schema = schema_of(meta)?
     let check: Option<Test> = if q.filter is .Some(f) { .Some(prepare(f, schema)?) } else { .None }
@@ -207,7 +207,7 @@ priv fn code_strings(a: arrow.Array) -> Option<parquet.Coded> needs { std.tasks.
 
 /// The first `k` matching rows in sort order. Only the sort columns are read in full, and the others
 /// just where a row made it.
-priv fn top_rows(src: Source, groups: [u64], wanted: [u64], q: Query, k: u64) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+priv fn top_rows(src: Source, groups: [u64], wanted: [u64], q: Query, k: u64) -> arrow.RecordBatch needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let sorts: Vec<u64> = []
     let rest: Vec<u64> = []
     for i in wanted {
@@ -271,7 +271,7 @@ priv struct Top {
     priv rows: Vec<u64>,
 }
 
-priv fn read_top(src: Source, group: u64, sorts: [u64], keys: [SortKey], k: u64) -> Top needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+priv fn read_top(src: Source, group: u64, sorts: [u64], keys: [SortKey], k: u64) -> Top needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let m = read_matching(src, group, sorts, true)?
     let best = first_rows(m.batch, keys, k)?
     let rows: Vec<u64> = []
@@ -280,7 +280,7 @@ priv fn read_top(src: Source, group: u64, sorts: [u64], keys: [SortKey], k: u64)
 }
 
 /// The given rows of one row group.
-priv fn read_rows(src: Source, group: u64, at: [u64], rows: [u64]) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+priv fn read_rows(src: Source, group: u64, at: [u64], rows: [u64]) -> arrow.RecordBatch needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let got = read_columns(src, group, at, true, [])?
     let cols: Vec<arrow.Array> = []
     for i in 0..at.len() { cols.push(gather_named(got.arrays[i], got.names, i, rows)?) }
@@ -290,7 +290,7 @@ priv fn read_rows(src: Source, group: u64, at: [u64], rows: [u64]) -> arrow.Reco
 /// With `loose`, gives rows as [[Share.Loose]] unless there's a limit on them.
 priv fn read_shares(
     src: Source, groups: [u64], wanted: [u64], q: Query, plan: Option<PiecePlan>, loose: bool,
-) -> Vec<Share> needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+) -> Vec<Share> needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let done = std.tasks.par_map_dynamic(groups, 1) { g =>
         let s: Option<Share> = try read_share(src, g, wanted, q, plan, loose)
         s
@@ -304,7 +304,7 @@ priv fn read_shares(
 /// Read one row group and take it as far as it can go without the others.
 priv fn read_share(
     src: Source, group: u64, wanted: [u64], q: Query, plan: Option<PiecePlan>, loose: bool,
-) -> Share needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+) -> Share needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let bare = plan is .None || q.joins.len() == 0 && q.group.len() == 0 && q.aggs.len() == 0
     if bare {
         let found = read_found(src, group, wanted, true)?.columns
@@ -399,14 +399,14 @@ priv struct Found {
 /// The matching rows of one row group. With `finished`, no column is left as codes.
 priv fn read_matching(
     src: Source, group: u64, wanted: [u64], finished: bool,
-) -> Matched needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+) -> Matched needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let Found { columns, names, rows } = read_found(src, group, wanted, finished)?
     Matched { batch: whole(move columns)?, names: move names, rows: move rows }
 }
 
 priv fn read_found(
     src: Source, group: u64, wanted: [u64], finished: bool,
-) -> Found needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+) -> Found needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let n = (src.meta.row_groups.get_view(group) ?? { fail parquet.Error.InvalidPage }).num_rows.to_u64()
     let fields = src.schema.project(wanted)?
     let .Some(t) = src.check else {
@@ -493,7 +493,7 @@ priv struct Loose {
 }
 
 /// For `keep`, see [[parquet.read_column]].
-priv fn read_columns(src: Source, group: u64, at: [u64], coded: bool, keep: [(u64, u64)]) -> Loose needs { std.tasks.Tasks } fails { parquet.Error, arrow.Error } {
+priv fn read_columns(src: Source, group: u64, at: [u64], coded: bool, keep: [(u64, u64)]) -> Loose needs { parquet.Fast, std.tasks.Tasks } fails { parquet.Error, arrow.Error } {
     let done = std.tasks.par_map_dynamic(at, 1) { i =>
         let c: Option<OneColumn> = try read_one(src, group, i, coded, keep)
         c
@@ -512,7 +512,7 @@ priv struct OneColumn {
     priv names: Option<arrow.Array>,
 }
 
-priv fn read_one(src: Source, group: u64, i: u64, coded: bool, keep: [(u64, u64)]) -> OneColumn needs { std.tasks.Tasks } fails { parquet.Error, arrow.Error } {
+priv fn read_one(src: Source, group: u64, i: u64, coded: bool, keep: [(u64, u64)]) -> OneColumn needs { parquet.Fast, std.tasks.Tasks } fails { parquet.Error, arrow.Error } {
     if coded && src.coded.contains(i) {
         if parquet.read_coded(src.file, src.meta, group, i, keep)? is .Some(c) {
             // Nothing stops a dictionary from listing a string twice, but grouping by codes can't have that.

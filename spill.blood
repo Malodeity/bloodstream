@@ -89,7 +89,7 @@ priv fn deal_out(
 priv fn read_and_deal(
     mut s: Spill, mark: bool, src: Source, groups: [u64], wanted: [u64], q: Query, plan: Option<PiecePlan>, used: [u64], key_at: [u64], parts: u64,
     sieve: [std.sync.Atomic<u64>],
-) -> Vec<Share> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+) -> Vec<Share> needs { parquet.Fast, std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
     let fd = std.sys.Fs.open(s.path, .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move fd)
     let end = std.sync.Atomic.new<u64>(s.size)
@@ -112,7 +112,7 @@ priv fn read_and_deal(
 priv fn read_and_deal_one(
     fd: std.os.Fd, end: std.sync.Atomic<u64>, mark: bool, src: Source, group: u64, wanted: [u64], q: Query, plan: Option<PiecePlan>,
     used: [u64], key_at: [u64], parts: u64, sieve: [std.sync.Atomic<u64>],
-) -> (Option<Share>, Vec<Block>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+) -> (Option<Share>, Vec<Block>) needs { parquet.Fast, std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
     let blocks: Vec<Block> = []
     match read_share(src, group, wanted, q, plan, false)? {
         .Summed(x) => (.Some(.Summed(move x)), move blocks),

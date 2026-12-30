@@ -2,8 +2,12 @@
 /// delegating raw Snappy block decompression to `pkg/snappy`.
 namespace bloodstream.parquet
 
+shareable extern service Fast {
+    fn unsnap(src: [u8], mut dst: [u8]) -> i32 = "bloodstream_unsnap"
+}
+
 /// Decode a Snappy raw block (with leading varint uncompressed length `target_len`) into `out`
-/// via `pkg/snappy`.
+/// with Google's code.
 ///
 /// Replaces `out`'s contents with the decoded payload (reusing `out`'s already-initialized
 /// prefix to avoid re-zeroing `0..target_len` on repeated pages; prior bytes never affect
@@ -16,7 +20,7 @@ priv fn snappy_decompress_into(
     expected: u64,
     has_expected: bool,
     mut out: Vec<u8>,
-) -> u64 fails { Error } {
+) -> u64 needs { Fast } fails { Error } {
     errdefer out.clear()
     let target_len = snappy.uncompressed_length(src) catch { _ => fail .InvalidSnappy }
     let limit = std.num.min(max_out, MAX_PAGE_BYTES)
@@ -35,7 +39,8 @@ priv fn snappy_decompress_into(
     out.resize_u8(target_len, 0)
     {
         let dst = out.slice_mut(0, target_len)
-        let _ = snappy.decompress_slice(src, mut dst) catch { _ => fail .InvalidSnappy }
+        // Google's way of doing it, in `unsnap/unsnap.c`.
+        if Fast.unsnap(src, mut dst) != 1 { fail .InvalidSnappy }
     }
     target_len
 }
@@ -50,7 +55,7 @@ priv fn decompress_page_into(
     expected_len: u64,
     mut zstd_scratch: std.compress.zstd.DecompressScratch,
     mut out: Vec<u8>,
-) fails { Error } {
+) needs { Fast } fails { Error } {
     errdefer out.clear()
     if expected_len > MAX_PAGE_BYTES {
         fail .SizeLimit

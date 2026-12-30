@@ -43,7 +43,7 @@ priv fn schema_of(meta: parquet.FileMetaData) -> arrow.Schema fails { parquet.Er
 pub fn read_parquet(
     file: [u8],
     columns: [str],
-) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+) -> Vec<arrow.RecordBatch> needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let meta = parquet.read_metadata(file)?
     let picked = pick_columns(meta, columns)?
     let schema = schema_of(meta)?.project(picked)?
@@ -58,7 +58,7 @@ pub fn read_parquet(
 pub fn read_table(
     file: [u8],
     columns: [str],
-) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+) -> arrow.RecordBatch needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let meta = parquet.read_metadata(file)?
     let picked = pick_columns(meta, columns)?
     let schema = schema_of(meta)?.project(picked)?
@@ -80,7 +80,7 @@ priv fn pick_columns(meta: parquet.FileMetaData, columns: [str]) -> Vec<u64> fai
 /// Columns `picked` of row groups `groups`, a part for each group.
 priv fn read_loose(
     file: [u8], meta: parquet.FileMetaData, schema: arrow.Schema, groups: [u64], picked: [u64],
-) -> Vec<Columns> needs { std.tasks.Tasks } fails { parquet.Error, arrow.Error } {
+) -> Vec<Columns> needs { parquet.Fast, std.tasks.Tasks } fails { parquet.Error, arrow.Error } {
     // Every column of every row group is a task of its own.
     let jobs: Vec<(u64, u64)> = []
     for rg in groups { for i in picked { jobs.push((rg, i)) } }
@@ -104,7 +104,7 @@ priv fn read_loose(
 /// Columns `picked` of row groups `groups`, end to end. `schema` is for those columns.
 priv fn read_all(
     file: [u8], meta: parquet.FileMetaData, schema: arrow.Schema, groups: [u64], picked: [u64],
-) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+) -> arrow.RecordBatch needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let rows: u64 = 0
     for g in groups { rows += meta.row_groups[g].num_rows.to_u64() }
     // Numbers go straight to their place, for which row groups have to be of one size.
@@ -142,7 +142,7 @@ priv fn read_all(
 /// read another way, or fails.
 priv fn read_placed(
     file: [u8], meta: parquet.FileMetaData, groups: [u64], col: u64, size: u64, rows: u64,
-) -> Option<arrow.Array> needs { std.tasks.Tasks } {
+) -> Option<arrow.Array> needs { parquet.Fast, std.tasks.Tasks } {
     let width = parquet.plain_width(meta, col)?
     let data: Vec<u8> = Vec.filled(rows * width, 0)
     let masks = std.sync.Mutex.new<Vec<(u64, Vec<u8>)>>([])

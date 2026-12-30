@@ -31,7 +31,7 @@ priv fn next_data_page(
     width: u64,
     rem_rows: u64,
     mut sc: QueryScratch,
-) -> (PageHeader, u64, u64, u64) fails { Error } {
+) -> (PageHeader, u64, u64, u64) needs { Fast } fails { Error } {
     loop {
         let (hdr, body_off) = parse_page_header(chunk, scan.pos)?
         let body_end = body_off + hdr.compressed_page_size.to_u64()
@@ -118,7 +118,7 @@ priv fn load_dictionary_page(
     pt: PhysicalType,
     width: u64,
     mut sc: QueryScratch,
-) -> u64 fails { Error } {
+) -> u64 needs { Fast } fails { Error } {
     let dh: DictionaryPageHeader = match hdr.dictionary {
         .Some(d) => d,
         .None => fail .InvalidDictionary,
@@ -174,7 +174,7 @@ priv fn prepare_data_page(
     codec: CompressionCodec,
     leaf: LeafColumn,
     mut sc: QueryScratch,
-) -> PreparedPage fails { Error } {
+) -> PreparedPage needs { Fast } fails { Error } {
     let is_optional = leaf.max_def > 0
     let is_nested = leaf.max_rep > 0 || leaf.max_def > 1
     if hdr.page_type == .DataPage {

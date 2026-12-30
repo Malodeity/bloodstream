@@ -1,14 +1,14 @@
 /// What bench.py and check.py run: one job a time, named by its arguments.
 namespace driver
 
-fn load(path: str, cols: [str]) -> Vec<arrow.RecordBatch> needs { std.sys.Fs, std.tasks.Tasks }
+fn load(path: str, cols: [str]) -> Vec<arrow.RecordBatch> needs { bloodstream.parquet.Fast, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, bloodstream.Error, bloodstream.parquet.Error, arrow.Error } {
     let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer { let _ = try std.ReadMap.close(move file) }
     bloodstream.read_parquet(file.view_of(), cols)?
 }
 
-fn table(path: str) -> arrow.RecordBatch needs { std.sys.Fs, std.tasks.Tasks }
+fn table(path: str) -> arrow.RecordBatch needs { bloodstream.parquet.Fast, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, bloodstream.Error, bloodstream.parquet.Error, arrow.Error } {
     let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer { let _ = try std.ReadMap.close(move file) }
@@ -20,7 +20,7 @@ fn save(path: str, b: arrow.RecordBatch) needs { std.sys.Fs } fails { std.sys.Io
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes))?
 }
 
-fn run(a: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+fn run(a: [str]) needs { bloodstream.parquet.Fast, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, bloodstream.Error, bloodstream.parquet.Error, arrow.Error } {
     if a[0] == "write" || a[0] == "writet" {
         let all = table(a[1])?
@@ -207,7 +207,7 @@ fn apply(b: arrow.RecordBatch, r: arrow.RecordBatch, a: [str]) -> arrow.RecordBa
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bloodstream.parquet.Fast } {
         try { run(std.os.args())?; 0u8 } catch {
             bloodstream.Error.Overflow => { std.sys.Stdio.eprintln("Overflow"); 3u8 }
             bloodstream.parquet.Error.UnsupportedType { .. } => 4u8
@@ -252,7 +252,7 @@ priv fn build_filter(a: [str], mut at: u64) -> bloodstream.Filter {
     bloodstream.when(column, op, v)
 }
 
-fn build_query(a: [str]) -> bloodstream.Query needs { std.sys.Fs, std.tasks.Tasks }
+fn build_query(a: [str]) -> bloodstream.Query needs { bloodstream.parquet.Fast, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, bloodstream.Error, bloodstream.parquet.Error, arrow.Error } {
     let q = bloodstream.Query {}
     let at: u64 = 0
@@ -289,7 +289,7 @@ fn build_query(a: [str]) -> bloodstream.Query needs { std.sys.Fs, std.tasks.Task
     q
 }
 
-fn run_query(path: str, q: bloodstream.Query) -> arrow.RecordBatch needs { std.sys.Fs, std.tasks.Tasks }
+fn run_query(path: str, q: bloodstream.Query) -> arrow.RecordBatch needs { bloodstream.parquet.Fast, std.sys.Fs, std.tasks.Tasks }
     fails { std.sys.IoError, bloodstream.Error, bloodstream.parquet.Error, arrow.Error } {
     let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer { let _ = try std.ReadMap.close(move file) }

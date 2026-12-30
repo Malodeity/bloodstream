@@ -36,7 +36,7 @@ pub struct WithFile {
 /// can differ once groups or joins go to disk.
 pub fn query_each(
     file: [u8], q: Query, options: StreamOptions, each: |move arrow.RecordBatch| -> bool from { each },
-) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+) needs { parquet.Fast, std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
     // Bigger steps than this only make for more cache misses.
     let share = std.num.min(memory_to_use(options) / 6, std.num.min(std.tasks.Tasks.width() * STEP, 1 << 30))
     let meta = parquet.read_metadata(file)?
@@ -300,7 +300,7 @@ priv fn open_side(j: WithFile) -> Side fails { parquet.Error } {
 /// Read a join's right side into memory, or if it's too big, onto disk.
 priv fn load_side(
     joins: [WithFile], sides: [Side], number: u64, q: Query, share: u64, dir: str,
-) -> Joining needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+) -> Joining needs { parquet.Fast, std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
     let j: WithFile = joins[number]
     let s: Side = sides[number]
     let check: Option<Test> = if j.filter is .Some(f) { .Some(prepare(f, s.schema)?) } else { .None }

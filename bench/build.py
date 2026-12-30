@@ -28,6 +28,6 @@ def driver():
     run(repo, "git", "-c", "user.name=bench", "-c", "user.email=bench@example.invalid", "commit", "-qm", "bench")
     tag = f"v0.1.{int(os.times().elapsed * 100)}"
     run(repo, "git", "tag", tag)
-    run(app, "blood", "pkg", "add", f"file://{repo}", "--tag", tag, "--name", "bloodstream", "--caps=Fs,Scheduler")
+    run(app, "blood", "pkg", "add", f"file://{repo}", "--tag", tag, "--name", "bloodstream", "--caps=Fs,Scheduler", "--allow-ffi")
     run(app, "blood", "build", "driver.main", "-o", out)
     return out

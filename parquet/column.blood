@@ -305,7 +305,7 @@ pub fn read_column(
     rg: u64,
     col: u64,
     keep: [(u64, u64)] = [],
-) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+) -> arrow.Array needs { Fast, std.tasks.Tasks } fails { Error, arrow.Error } {
     if rg >= meta.row_groups.len() { fail Error.InvalidPage }
     let c = meta.columns.get_view(col) ?? { fail Error.InvalidPage }
     let rows = meta.row_groups[rg].num_rows.to_u64()
@@ -341,7 +341,7 @@ pub fn plain_width(meta: FileMetaData, col: u64) -> Option<u64> {
 
 /// [[read_column]] for a column with a [[plain_width]], straight into the zeroed `dst`. Gives a bit for
 /// every row, set if it isn't null, or nothing if none is. `None` if it takes [[read_column]] after all.
-pub fn read_into(file: [u8], meta: FileMetaData, rg: u64, col: u64, mut dst: [u8]) -> Option<Vec<u8>> fails { Error } {
+pub fn read_into(file: [u8], meta: FileMetaData, rg: u64, col: u64, mut dst: [u8]) -> Option<Vec<u8>> needs { Fast } fails { Error } {
     let width = plain_width(meta, col) ?? { return .None }
     let .Leaf(i) = meta.columns[col].shape else { return .None }
     let group = meta.row_groups.get_view(rg) ?? { fail Error.InvalidPage }
@@ -400,7 +400,7 @@ pub struct Coded {
 
 /// [[read_column]] for strings that all come from one dictionary, which is much faster to filter and
 /// group by. `None` if the column isn't stored that way, or has nothing to gain from it.
-pub fn read_coded(file: [u8], meta: FileMetaData, rg: u64, col: u64, keep: [(u64, u64)] = []) -> Option<Coded> fails { Error, arrow.Error } {
+pub fn read_coded(file: [u8], meta: FileMetaData, rg: u64, col: u64, keep: [(u64, u64)] = []) -> Option<Coded> needs { Fast } fails { Error, arrow.Error } {
     if rg >= meta.row_groups.len() || col >= meta.columns.len() { fail Error.InvalidPage }
     let .Leaf(i) = meta.columns[col].shape else { return .None }
     let leaf = meta.leaves.get_view(i) ?? { fail Error.InvalidPage }
@@ -481,7 +481,7 @@ priv fn slots_of(c: Column, lead: LeafData) -> (arrow.NullBuffer, Vec<u8>) {
 /// Decode leaf column `col` of row group `rg`. With `coded`, gives the codes of a string column and
 /// its dictionary, or no rows and no dictionary if [[read_coded]] can't use it. For `keep`, which
 /// only goes for columns that aren't nested, see [[read_column]].
-priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64, coded: bool, keep: [(u64, u64)]) -> LeafData fails { Error, arrow.Error } {
+priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64, coded: bool, keep: [(u64, u64)]) -> LeafData needs { Fast } fails { Error, arrow.Error } {
     let group = meta.row_groups.get_view(rg) ?? { fail Error.InvalidPage }
     let leaf = meta.leaves.get_view(col) ?? { fail Error.InvalidPage }
     if group.columns[col].file_path is .Some(_) {

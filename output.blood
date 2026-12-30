@@ -17,7 +17,7 @@ pub enum Format {
 /// The file only appears at `path` once it's complete, and replaces one that's already there.
 pub fn query_to(
     file: [u8], q: Query, options: StreamOptions, path: str, format: Format,
-) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+) -> u64 needs { parquet.Fast, std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
     let staged = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 420)?
     let rows = try { fill_file(staged, file, q, options, format)? } catch {
         e => {
@@ -31,7 +31,7 @@ pub fn query_to(
 
 priv fn fill_file(
     staged: std.sys.AtomicFile, file: [u8], q: Query, options: StreamOptions, format: Format,
-) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+) -> u64 needs { parquet.Fast, std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
     let fd = std.sys.Fs.open_os(std.sys.AtomicFile.temp_path(staged), .ReadWrite)?
     defer std.sys.Fs.close_quiet(move fd)
     if format is .Parquet(o) { if copy_groups(fd, file, q, options, o)? is .Some(rows) { return rows } }
@@ -201,7 +201,7 @@ priv fn fill_from_text(
 /// That needs no steps, so that no core ever waits.
 priv fn copy_groups(
     fd: std.os.Fd, file: [u8], q: Query, options: StreamOptions, o: WriteOptions,
-) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+) -> Option<u64> needs { parquet.Fast, std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
     if q.filter is .Some(_) || q.group.len() > 0 || q.aggs.len() > 0 || q.having is .Some(_) || q.sort.len() > 0 { return .None }
     if q.limit is .Some(_) || q.joins.len() > 0 || options.joins.len() > 0 { return .None }
     let meta = parquet.read_metadata(file)?
@@ -239,7 +239,7 @@ priv fn copy_groups(
 
 priv fn copy_group(
     fd: std.os.Fd, end: std.sync.Atomic<u64>, src: Source, group: u64, wanted: [u64], q: Query, p: ParquetFile, o: WriteOptions,
-) -> Vec<parquet.RowGroup> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+) -> Vec<parquet.RowGroup> needs { parquet.Fast, std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
     let read = read_matching(src, group, wanted, true)?
     let b = selected(move read.batch, q)?
     let n = std.num.max(b.num_rows(), 1)
