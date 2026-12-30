@@ -33,7 +33,7 @@ First, [install Blood](https://github.com/anomalyco/blood#get-started). Then mak
 
 ```sh
 blood new sales && cd sales
-blood pkg add github:Malodeity/bloodstream@v0.2.0 --caps=Fs,Scheduler
+blood pkg add github:Malodeity/bloodstream@v0.3.0 --caps=Fs,Scheduler
 ```
 
 `--caps` gives it two permissions: `Fs` to use files, and `Scheduler` to use all your cores.
@@ -104,7 +104,7 @@ let top = bloodstream.query(file.view_of(), bloodstream.Query {
 | Ask a question of a Parquet file | `query` |
 | Ask a question of a table you already have | `query_batch` |
 | Work with a file bigger than your memory | `query_each` or `query_to` |
-| Do that with a big CSV or JSON file | `text_to_parquet` first, then one of those two |
+| Do that with a big CSV or JSON file | `query_text_each` or `query_text_to` |
 | Open a file and get its rows | `read_table`, `read_csv` or `read_json` |
 | Save a table to a file | `write_to` |
 
@@ -113,15 +113,15 @@ let top = bloodstream.query(file.view_of(), bloodstream.Query {
 ## How fast is it?
 
 We compare it with [DuckDB](https://duckdb.org), a popular and very fast tool for this kind of work. On an
-M1 Pro MacBook with 16 GB of memory, `bloodstream` was faster in 102 of 106 jobs. A few of them, in milliseconds:
+M1 Pro MacBook with 16 GB of memory, `bloodstream` was faster in 104 of 106 jobs. A few of them, in milliseconds:
 
 | Job | bloodstream | DuckDB |
 |---|---:|---:|
-| Read 15 million rows from Parquet | 93 | 227 |
-| Read a big CSV file | 41 | 151 |
-| Join a million rows | 14 | 43 |
-| Sort 15 million rows | 455 | 526 |
-| Filter by two conditions (our slowest against DuckDB) | 62 | 53 |
+| Read 15 million rows from Parquet | 86 | 228 |
+| Read a big CSV file | 49 | 188 |
+| Join a million rows | 13 | 41 |
+| Sort 15 million rows | 518 | 565 |
+| Filter by two conditions (our slowest against DuckDB) | 62 | 54 |
 
 It gives the same answers too: we check it against DuckDB with thousands of random questions, and with 19.7 million
 real New York taxi trips.

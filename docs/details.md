@@ -23,7 +23,9 @@ New here? Start with the [README](../README.md).
 | `read_csv(file, options)`, `write_csv(batch, delimiter, header)` | CSV. Works out column types unless you give them |
 | `read_json(file, columns)`, `write_json(batch)` | Newline-delimited JSON, or an array of objects when reading |
 | `write_to(batch, path, format)` | Writes a Parquet, CSV or JSON file without holding all its bytes in memory |
-| `text_to_parquet(file, text, path, options)` | Turns a CSV or JSON file of any size into Parquet, for `query_each` and `query_to` |
+| `query_text_each(file, text, query, options, each)` | `query_each` for a CSV or JSON file of any size |
+| `query_text_to(file, text, query, options, path, format)` | `query_to` for a CSV or JSON file of any size |
+| `text_to_parquet(file, text, path, options)` | Turns a CSV or JSON file of any size into Parquet. Worth it if you'll ask it many questions |
 | `filter_batch(batch, filter)` | Rows that match. Build filters with `when`, `.All`, `.Any`, `.IsNull` and `.NotNull` |
 | `concat(batches)` | Joins batches end to end |
 | `take(array, rows)`, `take_batch(batch, rows)` | Picks rows by number |
@@ -49,6 +51,14 @@ bloodstream.query_each(file.view_of(), q, bloodstream.StreamOptions { memory: 2 
 }?
 ```
 
+For a CSV or JSON file, use `query_text_each` or `query_text_to` and say what kind it is:
+
+```blood
+bloodstream.query_text_to(file.view_of(), .Csv(bloodstream.CsvOptions {}), q, bloodstream.StreamOptions {}, "by_city.csv", .Csv(','))?
+```
+
+If the file doesn't fit in memory, the columns that the query needs go through a temporary file.
+
 Sorts, groups and joins that don't fit in `memory` move to temporary files in `temp_dir` (`/var/tmp`
 unless you set it, or `C:\Windows\Temp` on Windows). `memory` is a target in bytes, not a hard cap. Left at 0, it's half the machine's
 memory where that can be read (Linux, containers included), and 512 MB for each core elsewhere. To join with another file
@@ -64,8 +74,9 @@ Without a `sort`, rows can come in any order once groups or joins spill.
 
 ## Limits
 
-Fixed in version 0.2:
+Fixed so far:
 
+- [x] **Big CSV and JSON files** can be queried in one step, with `query_text_each` and `query_text_to`.
 - [x] **Unusual column types** (half-precision numbers, intervals, enums, JSON) now open.
 - [x] **LZ4 and Brotli files** now open.
 - [x] **Damaged files** are noticed, if the file has checksums. You get an error, not wrong numbers.
@@ -86,8 +97,7 @@ Still open:
 | Saving durations | An error | Parquet has no such type |
 | Nested columns (lists, structs) in a huge block | Read whole, so they need more memory | Rows are harder to find in them |
 | CSV times finer than a microsecond | Stay text | Rounding them would lose digits |
-| Big CSV or JSON files | Take an extra step: `text_to_parquet` first | Types can change late in a file |
-| Graphics cards (GPU) | Not used | Only simple sums got faster when we tried. Grouping was much slower |
+| Graphics cards (GPU) | Not used | In our trials on a Mac, a GPU added up and grouped numbers 2 to 3 times faster than a simple loop on the processor. But everyone who uses `bloodstream` would have to allow C code, and Macs' GPUs can't add up 64-bit decimal numbers |
 
 A few things are choices, not gaps: whole numbers too big for 64 bits become floating-point numbers in
 CSV unless you give a type, and a map column reads as a list of key and value pairs.
@@ -125,14 +135,14 @@ python3 bench/check.py    # random queries, compared with DuckDB's answers
 python3 bench/bench.py    # every job's time and peak memory next to DuckDB's
 ```
 
-On an M1 Pro with 16 GB, `bloodstream` was faster than DuckDB 2.0.1 in 102 of 106 jobs, and took 1 to 16%
-longer in the other four. It used less memory in 63, and up to 2.5 times more in the worst. The Mac counts
-big blocks that a program has freed but not handed back. Without those it used less in 98, and up to 1.5 times
+On an M1 Pro with 16 GB, `bloodstream` was faster than DuckDB 2.0.1 in 104 of 106 jobs, and took 2 to 15%
+longer in the other two. It used less memory in 64, and up to 2.5 times more in the worst. The Mac counts
+big blocks that a program has freed but not handed back. Without those it used less in 99, and up to 1.5 times
 more. The data is made up, and DuckDB runs SQL from Python, so try your own.
 
 On real data, New York's 19.7 million Uber and Lyft trips of January 2024 (`fhvhv_tripdata_2024-01.parquet`),
-it gave the same answers in all 13 queries tried. It was 3 to 61% faster in 11, level in one, and took 6% longer
-in one.
+it gave the same answers in all 13 queries tried. It was 4 to 93% faster in 11, level in one, and took 5% longer
+in one. A question about the same trips as a 2.9 GB CSV file took 0.6 seconds, against 1.4 for DuckDB.
 
 `bench.py` exits with 1 if a job falls behind DuckDB, or is much slower than in `bench/results.json`.
 The scripts need `blood` on the `PATH`, and Python with `duckdb`, `numpy` and `pyarrow`.

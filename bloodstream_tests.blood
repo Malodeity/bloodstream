@@ -460,6 +460,24 @@ test "dictionary, seconds and binary columns can be written" {
     }
 }
 
+test "text files bigger than memory answer the same in one step" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let lines: Vec<u8> = []
+        lines.push_bytes("k,v,unused\n")
+        for i in 0..100_000 { lines.push_bytes("${i % 7},${i},text\n") }
+        let q = Query { group: ["k"], aggs: [Agg { op: .Sum, column: "v", name: "x" }], sort: [SortKey { column: "k" }] }
+        for memory in [100_000u64, 1 << 32] {
+            let out: Vec<u8> = []
+            query_text_each(lines, .Csv(CsvOptions {}), q, StreamOptions { memory }) { move b =>
+                let part: Option<Vec<u8>> = try write_csv(b, ',', false)
+                out.push_bytes(part ?? [])
+                true
+            }?
+            assert text(out).starts_with("0,714264285\n1,714278571\n")
+        }
+    }
+}
+
 test "ranges of rows to read merge, overlap and leave gaps" {
     assert common_ranges([(0, 10), (20, 30)], [(5, 25)]) == [(5, 10), (20, 25)]
     assert common_ranges([(0, 10)], [(10, 20)]).len() == 0
