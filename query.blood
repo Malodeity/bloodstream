@@ -300,7 +300,8 @@ priv fn read_share(
     .Rows(with_columns(m.batch.schema(), move cols, n)?)
 }
 
-/// The file's columns that a query needs beyond its filter, in file order.
+/// The file's columns that a query needs beyond its filter. They're in the order of `select` if those
+/// are all of them, which saves putting them in order later, and in file order if not.
 priv fn columns_used(q: Query, schema: arrow.Schema) -> Vec<u64> {
     let grouped = q.group.len() > 0 || q.aggs.len() > 0
     let names: Vec<str> = q.group.clone()
@@ -318,7 +319,10 @@ priv fn columns_used(q: Query, schema: arrow.Schema) -> Vec<u64> {
     for i in 0..schema.num_fields() {
         if (!grouped && q.select.len() == 0) || names.contains(schema.fields[i].name) { out.push(i) }
     }
-    out
+    if grouped || q.joins.len() > 0 || q.select.len() != out.len() { return out }
+    let ordered: Vec<u64> = []
+    for name in q.select { if schema.index_of(name) is .Some(i) { if !ordered.contains(i) { ordered.push(i) } } }
+    if ordered.len() == out.len() { ordered } else { out }
 }
 
 /// String columns to read as the file's own codes: those that are only filtered on, grouped by or returned.

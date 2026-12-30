@@ -389,7 +389,10 @@ priv fn same_bytes(a: [u8], p: u64, b: [u8], q: u64, len: u64) -> bool {
 /// how many distinct tags there are.
 priv fn encode_run(tags: [u64], extra: [u64], rows: [u64], base: u64, check: Option<BytesColumn>, expected: u64) -> Codes {
     let (lo, span) = if extra.len() == 0 { tag_range(tags) } else { (0u64, std.u64.MAX) }
-    if span < tags.len() * 8 + 1024 { return encode_dense(tags, rows, base, lo, span) }
+    if span < tags.len() * 8 + 1024 { return encode_dense(tags, rows, base, lo, span, 1, 0) }
+    if extra.len() == 0 {
+        if common_step(tags, lo, span) is .Some((inverse, shift, steps)) { return encode_dense(tags, rows, base, lo, steps, inverse, shift) }
+    }
     let .Some(col) = check else { return encode_hashed(tags, extra, rows, base, .None, expected) }
     // Take equal hashes and lengths as equal strings, then compare every string in one sweep. That's
     // much faster than comparing along the way, as the reads don't wait for each other. Two strings
@@ -408,9 +411,49 @@ priv fn encode_run(tags: [u64], extra: [u64], rows: [u64], base: u64, check: Opt
     c
 }
 
-/// [[encode_run]] for tags in `lo..=lo + span`, with a plain lookup table.
+/// A step that all tags are a multiple of from `lo`, if that makes a plain lookup table small enough.
+/// Timestamps are often whole seconds or days, stored in microseconds.
+///
+/// Gives `inverse` and `shift` for [[steps_from]], and the highest number of steps.
 @overflow(wrap)
-priv fn encode_dense(tags: [u64], rows: [u64], base: u64, lo: u64, span: u64) -> Codes {
+priv fn common_step(tags: [u64], lo: u64, span: u64) -> Option<(u64, u64, u64)> {
+    let step: u64 = 0
+    for i in 0..std.num.min(tags.len(), 64) {
+        let a = tags[i] - lo
+        while a != 0 {
+            let rest = step % a
+            step = a
+            a = rest
+        }
+    }
+    if step < 2 || span / step >= tags.len() * 8 + 1024 { return .None }
+    let shift: u64 = 0
+    while (step >> shift) & 1 == 0 { shift += 1 }
+    let odd = step >> shift
+    // Newton's method: every round doubles the number of right bits, starting from 3.
+    let inverse = odd
+    for _ in 0..5 { inverse = inverse * (2 - odd * inverse) }
+    let most = span / step
+    let worst: u64 = 0
+    for i in 0..tags.len() {
+        let k = steps_from(tags[i], lo, inverse, shift)
+        worst = if k > worst { k } else { worst }
+    }
+    // Anything that isn't a multiple comes out higher than any multiple can.
+    if worst > most { .None } else { .Some((inverse, shift, most)) }
+}
+
+/// `(tag - lo) / step` without dividing.
+@inline(always)
+@overflow(wrap)
+priv fn steps_from(tag: u64, lo: u64, inverse: u64, shift: u64) -> u64 {
+    let x = (tag - lo) * inverse
+    (x >> shift) | ((x << 1) << (63 - shift))
+}
+
+/// [[encode_run]] with a plain lookup table, for tags that are 0 to `span` steps from `lo`.
+@overflow(wrap)
+priv fn encode_dense(tags: [u64], rows: [u64], base: u64, lo: u64, span: u64, inverse: u64, shift: u64) -> Codes {
     let n = tags.len()
     let codes: Vec<u32> = Vec.filled(n, 0)
     let out: [u32] = codes.slice_mut(0, n)
@@ -418,7 +461,7 @@ priv fn encode_dense(tags: [u64], rows: [u64], base: u64, lo: u64, span: u64) ->
     let seen: Vec<u32> = Vec.filled(span + 1, NO_CODE)
     let table: [u32] = seen.slice_mut(0, span + 1)
     for i in 0..n {
-        let at = tags[i] - lo
+        let at = steps_from(tags[i], lo, inverse, shift)
         let c = table[at]
         if c == NO_CODE {
             c = first_row.len().to_u32()

@@ -1,0 +1,15 @@
+namespace bloodstream.parquet
+
+test "wide codes unpack the same with one load each" {
+    let src: Vec<u8> = []
+    for i in 0..320u64 { src.push((i * 151 % 251).to_u8()) }
+    for bw in 17..32u64 {
+        let groups = src.len() / bw
+        let slow: Vec<u32> = Vec.filled(groups * 8, 0)
+        for g in 0..groups { unpack8_u32(src, g * bw, bw, mut slow.slice_mut(0, groups * 8), g * 8) }
+        let fast: Vec<u32> = Vec.filled(groups * 8, 0)
+        let n = unpack_wide(src, 0, bw, groups, mut fast.slice_mut(0, groups * 8), 0)
+        assert n + 1 >= groups
+        assert fast[0..n * 8] == slow[0..n * 8]
+    }
+}

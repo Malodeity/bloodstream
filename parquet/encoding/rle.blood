@@ -225,6 +225,23 @@ priv fn unpack8_u32(src: [u8], sp: u64, bw: u64, mut dst: [u32], dp: u64) {
     }
 }
 
+/// Unpack up to `groups` times 8 values of 17 to 31 bits, with one load each. Stops where a load
+/// would go past the end of `src`, and returns how many groups it did.
+@overflow(wrap)
+priv fn unpack_wide(src: [u8], pos: u64, bw: u64, groups: u64, mut dst: [u32], done: u64) -> u64 {
+    // The last load of a group starts under `bw` bytes in, and takes 8.
+    if src.len() < pos + bw + 8 { return 0 }
+    let n = std.num.min(groups, (src.len() - pos - 8) / bw)
+    let mask = (1u64 << bw) - 1
+    let bytes: [u8] = src[pos..pos + n * bw + 8]
+    let bit: u64 = 0
+    for i in 0..n * 8 {
+        dst[done + i] = ((std.bytes.load_u64_le(bytes, bit >> 3) >> (bit & 7)) & mask).to_u32()
+        bit += bw
+    }
+    n
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn decode_bp_le7(src: [u8], pos: u64, bulk: u64, bw: u64, mut dst: [u32], done: u64) {
@@ -410,7 +427,10 @@ priv fn decode_rle_u32_slice(
         } else if bit_width == 3 {
             decode_bp_le7(src, pos, bulk, 3, mut dst, done); pos += bulk * 3; done += n_bulk
         } else {
-            for _ in 0..bulk {
+            let k: u64 = 0
+            if bit_width > 16 && bit_width < 32 { k = unpack_wide(src, pos, bit_width, bulk, mut dst, done) }
+            pos += k * bit_width; done += k * 8
+            for _ in k..bulk {
                 unpack8_u32(src, pos, bit_width, mut dst, done)
                 pos += bit_width; done += 8
             }

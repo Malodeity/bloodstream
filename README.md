@@ -141,6 +141,10 @@ On an M1 Pro with 16 GB, `bloodstream` was faster than DuckDB 2.0.1 in 103 of 10
 longer in the other three, which spend much of their time unpacking Snappy. It used less memory in 44, and up to
 five times more in the worst. The data is made up, and DuckDB runs SQL from Python, so try your own.
 
+On real data, New York's 19.7 million Uber and Lyft trips of January 2024 (`fhvhv_tripdata_2024-01.parquet`),
+it gave the same answers in all 13 queries tried. It was 3 to 61% faster in 11, level in one, and took 6% longer
+in one.
+
 `bench.py` exits with 1 if a job falls behind DuckDB, or is much slower than in `bench/results.json`.
 The scripts need `blood` on the `PATH`, and Python with `duckdb`, `numpy` and `pyarrow`.
 

@@ -397,3 +397,17 @@ test "ranges of rows to read merge, overlap and leave gaps" {
     assert ranges_of([3, 4, 900, 5000]) == [(3, 5), (900, 901), (5000, 5001)]
     assert ranges_of([3, 4, 6, 7]) == [(3, 8)]
 }
+
+test "keys in even steps are numbered like any others" {
+    // Steps of a million, an odd step, and a last tag that breaks the step.
+    for step in [1000000u64, 7, 3 << 40] {
+        let tags: Vec<u64> = []
+        for i in 0..4000u64 { tags.push(500 + (i * 37 % 1000) * step) }
+        for broken in [false, true] {
+            if broken { tags[3999] += 1 }
+            let c = encode_run(tags, [], [], 0, .None, 0)
+            assert c.first_row.len() == (if broken { 1001 } else { 1000 })
+            for i in 0..tags.len() { assert tags[c.first_row[c.codes[i].to_u64()]] == tags[i] }
+        }
+    }
+}
