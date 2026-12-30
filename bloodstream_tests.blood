@@ -524,7 +524,7 @@ test "a footer that claims absurd sizes fails, and doesn't trap" {
 }
 
 test "texts spread over many row groups come back whole, gaps too" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, parquet.Fast } {
         let lines: Vec<u8> = []
         lines.push_bytes("t\n")
         for i in 0..20_050 { lines.push_bytes(if i / 1000 % 3 == 1 && i % 7 == 0 { "\n" } else { "text ${i * 31}\n" }) }
