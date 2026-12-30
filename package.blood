@@ -3,6 +3,6 @@ Package {
     name: "bloodstream"
     version: "0.1.0"
     src: "."
-    caps: [.Scheduler]
+    caps: [.Fs, .Scheduler]
     deps: [Dep { name: "arrow", source: .Blood }, Dep { name: "snappy", source: .Blood }]
 }

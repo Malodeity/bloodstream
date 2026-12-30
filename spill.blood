@@ -1,0 +1,348 @@
+/// Temporary files for what doesn't fit in memory.
+namespace bloodstream
+
+/// About how many bytes a batch takes in memory.
+priv fn weigh(b: arrow.RecordBatch) -> u64 {
+    let total: u64 = 0
+    for i in 0..b.num_columns() { total += weigh_array(b.column(i)) }
+    total
+}
+
+priv fn weigh_array(a: arrow.Array) -> u64 {
+    let n = a.len()
+    let values: u64 = match a {
+        .Primitive(x) => n * x.byte_width(),
+        .FixedSizeBinary(x) => n * x.byte_width(),
+        .Boolean(_) => n / 8,
+        .Binary(x) => raw_len(a) + n * (if x.is_large() { 8 } else { 4 }),
+        .Struct(x) => {
+            let total: u64 = 0
+            for i in 0..x.num_fields() { total += weigh_array(x.column(i)) }
+            total
+        }
+        .List(x) => n * 4 + weigh_array(x.values()),
+        _ => 0,
+    }
+    values + if a.null_count() > 0 { n / 8 } else { 0 }
+}
+
+/// A temporary file of record batches, each belonging to a numbered part.
+priv struct Spill {
+    priv path: str,
+    priv size: u64 = 0,
+    priv blocks: Vec<Block> = [],
+}
+
+@derive(Copy)
+priv struct Block {
+    priv part: u64,
+    priv at: u64,
+    priv len: u64,
+}
+
+/// Add rows of `b` as one block per job, which names a part and its rows.
+priv fn spill_rows(
+    mut s: Spill, b: arrow.RecordBatch, jobs: [(u64, Vec<u64>)],
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(s.path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sync.Atomic.new<u64>(s.size)
+    let done = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        let blocks: Option<Vec<Block>> = try write_blocks(fd, end, b, [(j.0, j.1.view_of())])
+        blocks
+    }
+    let at: u64 = 0
+    // A task can't pass on several kinds of error, so a failed block runs again here to raise its own.
+    for d in move done {
+        s.blocks.append_move(d ?? write_blocks(fd, end, b, [(jobs[at].0, jobs[at].1.view_of())])?)
+        at += 1
+    }
+    s.size = end.into_inner()
+}
+
+/// Rows that a task deals out at a time. They should fit in a core's cache, more or less.
+priv const DEALT: u64 = 1 << 17
+
+/// Add batches, dealt out to `parts` parts by key. For `sieve`, see [[deal_rows]].
+priv fn deal_out(
+    mut s: Spill, batches: [arrow.RecordBatch], key_at: [u64], parts: u64, sieve: [std.sync.Atomic<u64>],
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let jobs: Vec<(u64, u64)> = []
+    for i in 0..batches.len() { for k in 0..(batches[i].num_rows() + DEALT - 1) / DEALT { jobs.push((i, k * DEALT)) } }
+    let fd = std.sys.Fs.open(s.path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sync.Atomic.new<u64>(s.size)
+    let done = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        let blocks: Option<Vec<Block>> = try deal_some(fd, end, batches[j.0], j.1, key_at, parts, sieve)
+        blocks
+    }
+    let at: u64 = 0
+    for d in move done {
+        s.blocks.append_move(d ?? deal_some(fd, end, batches[jobs[at].0], jobs[at].1, key_at, parts, sieve)?)
+        at += 1
+    }
+    s.size = end.into_inner()
+}
+
+/// Read row groups, and deal rows straight out to `parts` parts. Those only have the columns `used`,
+/// and `key_at` counts in those. With `mark`, their keys go into the sieve instead of through it. Gives back the summaries of row groups that got one instead.
+priv fn read_and_deal(
+    mut s: Spill, mark: bool, src: Source, groups: [u64], wanted: [u64], q: Query, plan: Option<PiecePlan>, used: [u64], key_at: [u64], parts: u64,
+    sieve: [std.sync.Atomic<u64>],
+) -> Vec<Share> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(s.path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sync.Atomic.new<u64>(s.size)
+    let done = std.tasks.par_map_dynamic(groups, 1) { g =>
+        let got: Option<(Option<Share>, Vec<Block>)> = try read_and_deal_one(fd, end, mark, src, g, wanted, q, plan, used, key_at, parts, sieve)
+        got
+    }
+    let out: Vec<Share> = []
+    let at: u64 = 0
+    for d in move done {
+        let (share, blocks) = d ?? read_and_deal_one(fd, end, mark, src, groups[at], wanted, q, plan, used, key_at, parts, sieve)?
+        s.blocks.append_move(move blocks)
+        if share is .Some(x) { out.push(move x) }
+        at += 1
+    }
+    s.size = end.into_inner()
+    out
+}
+
+priv fn read_and_deal_one(
+    fd: std.os.Fd, end: std.sync.Atomic<u64>, mark: bool, src: Source, group: u64, wanted: [u64], q: Query, plan: Option<PiecePlan>,
+    used: [u64], key_at: [u64], parts: u64, sieve: [std.sync.Atomic<u64>],
+) -> (Option<Share>, Vec<Block>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+    let blocks: Vec<Block> = []
+    match read_share(src, group, wanted, q, plan)? {
+        .Summed(x) => (.Some(.Summed(move x)), move blocks),
+        .Rows(b) => {
+            let thin = if used == numbers(b.num_columns()) { move b } else { b.project(used)? }
+            if mark { mark_keys([thin.slice(0, thin.num_rows())?], key_at, sieve) }
+            let through: [std.sync.Atomic<u64>] = if mark { [] } else { sieve }
+            for k in 0..(thin.num_rows() + DEALT - 1) / DEALT { blocks.append_move(deal_some(fd, end, thin, k * DEALT, key_at, parts, through)?) }
+            (.None, move blocks)
+        }
+    }
+}
+
+priv fn deal_some(
+    fd: std.os.Fd, end: std.sync.Atomic<u64>, b: arrow.RecordBatch, from: u64, key_at: [u64], parts: u64, sieve: [std.sync.Atomic<u64>],
+) -> Vec<Block> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let dealt = deal_rows(b, key_at, from, std.num.min(from + DEALT, b.num_rows()), parts, sieve)
+    let jobs: Vec<(u64, [u64])> = []
+    for p in 0..parts { if dealt[p].len() > 0 { jobs.push((p, dealt[p].view_of())) } }
+    write_blocks(fd, end, b, jobs)?
+}
+
+/// Write one block per job in one go. `end` is where the file ends, which other tasks move too.
+priv fn write_blocks(
+    fd: std.os.Fd, end: std.sync.Atomic<u64>, b: arrow.RecordBatch, jobs: [(u64, [u64])],
+) -> Vec<Block> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    let out: Vec<Block> = []
+    for j in jobs {
+        let block = encode_block(b, j.1)?
+        out.push(Block { part: j.0, at: bytes.len(), len: block.len() })
+        bytes.push_bytes(block.view_of())
+    }
+    let at = end.fetch_add(bytes.len(), .AcqRel)
+    write_whole(fd, at, bytes)?
+    for i in 0..out.len() { out[i].at += at }
+    out
+}
+
+priv fn encode_block(b: arrow.RecordBatch, rows: [u64]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let part = gather_batch(b, rows)?
+    arrow.write_file(part.schema().to_owned(), [move part])?
+}
+
+/// Write all of `bytes` at `at`.
+priv fn write_whole(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len()])?
+        if n == 0 { fail std.sys.io_of(std.os.EIO, "") }
+        done += n
+    }
+}
+
+/// Read blocks back from the mapped file.
+priv fn read_blocks(file: [u8], blocks: [Block]) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { arrow.Error } {
+    let done = std.tasks.par_map_dynamic(blocks, 1) { b =>
+        let got: Option<arrow.RecordBatch> = try read_block(file, b)
+        got
+    }
+    let out: Vec<arrow.RecordBatch> = []
+    for d in move done { out.push(d ?? read_block(file, blocks[out.len()])?) }
+    out
+}
+
+priv fn read_block(file: [u8], b: Block) -> arrow.RecordBatch fails { arrow.Error } {
+    let src = file[b.at..b.at + b.len]
+    let r = arrow.FileReader.with_options(src, arrow.IpcReadOptions { max_decompressed_bytes: std.u64.MAX, ..arrow.IpcReadOptions {} })?
+    r.read_batch(src, 0)?
+}
+
+/// Deal the rows between `from` and `to` out to parts by their keys, so that equal keys end up
+/// together. `parts` is a power of 2. A `sieve` leaves out most rows whose key [[mark_keys]] hasn't seen.
+priv fn deal_rows(b: arrow.RecordBatch, key_at: [u64], from: u64, to: u64, parts: u64, sieve: [std.sync.Atomic<u64>]) -> Vec<Vec<u64>> {
+    let hashes = hash_rows(b, key_at, from, to)
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..parts { out.push([]) }
+    let first = std.num.min(to - from, 1024)
+    let missing: u64 = 0
+    if sieve.len() > 0 { for i in 0..first { if !is_marked(sieve, hashes[i]) { missing += 1 } } }
+    // Not worth a look when nearly every row is there.
+    if missing * 16 < first || sieve.len() == 0 {
+        for i in 0..to - from { out[(hashes[i] >> 32) & (parts - 1)].push(from + i) }
+    } else {
+        for i in 0..to - from { if is_marked(sieve, hashes[i]) { out[(hashes[i] >> 32) & (parts - 1)].push(from + i) } }
+    }
+    out
+}
+
+priv fn hash_rows(b: arrow.RecordBatch, key_at: [u64], from: u64, to: u64) -> Vec<u64> {
+    let hashes: Vec<u64> = Vec.filled(to - from, 0)
+    for i in key_at { hash_column(b.column(i), from, mut hashes.slice_mut(0, to - from)) }
+    hashes
+}
+
+/// The bits that a hash sets in one word of a sieve, which has a power of 2 of them.
+@inline(always)
+priv fn sieve_bits(h: u64) -> u64 { (1 << (h >> 42 & 63)) | (1 << (h >> 48 & 63)) | (1 << (h >> 54 & 63)) }
+
+@inline(always)
+priv fn is_marked(sieve: [std.sync.Atomic<u64>], h: u64) -> bool {
+    let bits = sieve_bits(h)
+    sieve[h & (sieve.len() - 1)].load(.Relaxed) & bits == bits
+}
+
+/// Note in a sieve which keys there are.
+priv fn mark_keys(batches: [arrow.RecordBatch], key_at: [u64], sieve: [std.sync.Atomic<u64>]) needs { std.tasks.Tasks } {
+    if sieve.len() == 0 { return }
+    let jobs: Vec<(u64, u64)> = []
+    for i in 0..batches.len() { for k in 0..(batches[i].num_rows() + DEALT - 1) / DEALT { jobs.push((i, k * DEALT)) } }
+    let _ = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        let n = batches[j.0].num_rows()
+        for h in hash_rows(batches[j.0], key_at, j.1, std.num.min(j.1 + DEALT, n)) {
+            let _ = sieve[h & (sieve.len() - 1)].fetch_or(sieve_bits(h), .Relaxed)
+        }
+        true
+    }
+}
+
+/// How many parts to deal about `size` bytes out to, so that every core can take one at the same time.
+priv fn parts_for(size: u64, share: u64) -> u64 needs { std.tasks.Tasks } {
+    let most = std.num.max(share / (2 * std.tasks.Tasks.width()), 1)
+    let parts: u64 = 16
+    while parts < 1024 && size / parts > most { parts *= 2 }
+    parts
+}
+
+/// Mix the values from row `from` on into `hashes`. Equal values, going by [[group_by]], mix alike.
+@overflow(wrap)
+priv fn hash_column(a: arrow.Array, from: u64, mut hashes: [u64]) {
+    let n = hashes.len()
+    let ok: Vec<bool> = if a.null_count() > 0 { valid_rows(a, [], from, n) } else { [] }
+    if exact_numbers(a, from, from + n) is .Some(xs) {
+        for i in 0..n { hashes[i] = stir(hashes[i], if ok.len() == 0 || ok[i] { xs[i] } else { NULL_EXTRA }) }
+        return
+    }
+    match a {
+        .Binary(x) => {
+            let c = bytes_column(x)
+            for i in 0..n { hashes[i] = stir(hashes[i], if ok.len() == 0 || ok[i] { std.hash.wyhash(bytes_of(c, from + i), 1) } else { NULL_EXTRA }) }
+        }
+        .Primitive(x) => {
+            let w = x.byte_width()
+            for i in 0..n { hashes[i] = stir(hashes[i], if ok.len() == 0 || ok[i] { std.hash.wyhash(x.raw_values()[(from + i) * w..(from + i + 1) * w], 1) } else { NULL_EXTRA }) }
+        }
+        .FixedSizeBinary(x) => {
+            let w = x.byte_width()
+            for i in 0..n { hashes[i] = stir(hashes[i], if ok.len() == 0 || ok[i] { std.hash.wyhash(x.raw_data()[(from + i) * w..(from + i + 1) * w], 1) } else { NULL_EXTRA }) }
+        }
+        _ => {}
+    }
+}
+
+/// Unlike [[mix]], so that parts of a file don't all land in the same splits in memory.
+@inline(always)
+@overflow(wrap)
+priv fn stir(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0xd6e8_feb8_6659_fd93
+    let z = (y ^ (y >> 32)) * 0xa076_1d64_78bd_642f
+    z ^ (z >> 29)
+}
+
+/// A summary as one row per group, with its totals in columns.
+priv fn flatten(s: Summary, key_at: [u64], plans: [Plan]) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let fields: Vec<arrow.Field> = []
+    let cols: Vec<arrow.Array> = []
+    let first = numbers(s.groups)
+    for i in key_at { cols.push(gather(s.rows.column(i), first, false)?) }
+    for i in 0..plans.len() {
+        if plans[i].method is .BestBytes { .. } {
+            cols.push(gather(s.rows.column(plans[i].column), s.states[i].b, true)?)
+        } else {
+            cols.push(numbers_column(s.states[i].a, s.groups)?)
+            cols.push(numbers_column(s.states[i].b, s.groups)?)
+        }
+    }
+    for i in 0..cols.len() { fields.push(arrow.Field.new("${i}", cols[i].data_type(), true)) }
+    arrow.RecordBatch.with_row_count(arrow.Schema.new(move fields), move cols, s.groups)?
+}
+
+/// Undo [[flatten]]. `schema` names the columns that the summary's rows had.
+priv fn unflatten(flat: arrow.RecordBatch, schema: arrow.Schema, key_at: [u64], plans: [Plan]) -> Summary needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let n = flat.num_rows()
+    // The groups' keys, then the best strings of one total after another.
+    let from: Vec<(u64, u64)> = []
+    for i in 0..key_at.len() { from.push((key_at[i], i)) }
+    let blocks: Vec<Vec<(u64, u64)>> = [move from]
+    let states: Vec<State> = []
+    let at = key_at.len()
+    for p in plans {
+        if p.method is .BestBytes { .. } {
+            let base = blocks.len() * n
+            let ok = valid_rows(flat.column(at), [], 0, n)
+            let rows: Vec<u64> = []
+            for i in 0..n { rows.push(if ok[i] { base + i } else { NO_ROW }) }
+            states.push(State { a: [], b: move rows })
+            blocks.push([(p.column, at)])
+            at += 1
+        } else {
+            states.push(State { a: column_numbers(flat.column(at)), b: column_numbers(flat.column(at + 1)) })
+            at += 2
+        }
+    }
+    let gaps: Vec<u64> = Vec.filled(n, NO_ROW)
+    let batches: Vec<arrow.RecordBatch> = []
+    for b in blocks {
+        let cols: Vec<arrow.Array> = []
+        for i in 0..schema.num_fields() {
+            let here: Option<u64> = for f in b { if f.0 == i { break .Some(f.1) } } else { .None }
+            // Totals still need to know the type of what they add up.
+            cols.push(if here is .Some(k) { flat.column(k).slice(0, n)? } else { gather(arrow.Array.new_empty(schema.fields[i].data_type)?, gaps, true)? })
+        }
+        batches.push(with_columns(schema, move cols, n)?)
+    }
+    Summary { rows: concat(batches)?, states: move states, groups: n }
+}
+
+/// Totals as a column, or a column of nulls if there are none.
+priv fn numbers_column(xs: [u64], n: u64) -> arrow.Array fails { arrow.Error } {
+    if xs.len() == 0 { return .Null(arrow.NullArray.new(n)) }
+    let out: Vec<u8> = Vec.filled(n * 8, 0)
+    let dst: [u8] = out.slice_mut(0, n * 8)
+    for i in 0..n { std.bytes.store_u64_le_slice(mut dst, i * 8, xs[i]) }
+    .Primitive(arrow.PrimitiveArray.from_parts(.UInt64, buffer_of(move out), arrow.NullBuffer.none(n), 0, n)?)
+}
+
+priv fn column_numbers(a: arrow.Array) -> Vec<u64> {
+    let .Primitive(x) = a else { return [] }
+    let src = x.raw_values()
+    let out: Vec<u64> = Vec.filled(x.len(), 0)
+    for i in 0..x.len() { out[i] = std.bytes.load_u64_le(src, i * 8) }
+    out
+}

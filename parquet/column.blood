@@ -336,7 +336,7 @@ pub fn read_coded(file: [u8], meta: FileMetaData, rg: u64, col: u64) -> Option<C
 }
 
 /// The leaves in a column, which are always numbered in a row.
-priv fn leaf_ids(c: Column, mut out: Vec<u64>) {
+pub fn leaf_ids(c: Column, mut out: Vec<u64>) {
     match c.shape {
         .Leaf(i) => out.push(i),
         .Struct(members) | .List(members) => { for m in members { leaf_ids(m, mut out) } }

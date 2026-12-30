@@ -1,0 +1,926 @@
+/// Queries over files that don't fit in memory.
+namespace bloodstream
+
+/// How to run a query on big files.
+pub struct StreamOptions {
+    /// About how many bytes of memory to use. 0 works it out: half of what a Linux
+    /// machine or container has, and elsewhere 512 MiB for every core.
+    ///
+    /// A row group is always read whole, so files with huge ones can need more.
+    pub memory: u64 = 0,
+    /// Where to put temporary files. They can take as much space as the uncompressed columns that a
+    /// query uses. Pick a real disk: on some Linux systems `/tmp` is memory.
+    pub temp_dir: str = "/var/tmp",
+    /// Files to join on after `Query.filter`, before `Query.joins`. They may be bigger than memory too.
+    pub joins: Vec<WithFile> = [],
+}
+
+/// A Parquet file as the right side of a [[join]].
+pub struct WithFile {
+    pub file: [u8],
+    /// Rows of the file to keep.
+    pub filter: Option<Filter> = .None,
+    pub left_on: Vec<str>,
+    pub right_on: Vec<str>,
+    pub kind: JoinKind = .Inner,
+}
+
+/// Run a query on a Parquet file of any size, handing over the result batch by batch.
+///
+/// `file` should be a memory map (`std.sys.Fs.mmap_ro_os`), so that only the parts in use take up
+/// memory. `each` gets at least one batch, and returns whether to go on. What doesn't fit goes to
+/// temporary files, which are removed at the end.
+///
+/// Gives the same rows as [[query]]. Sorted results come in the same order too. Otherwise the order
+/// can differ once groups or joins go to disk.
+pub fn query_each(
+    file: [u8], q: Query, options: StreamOptions, each: |arrow.RecordBatch| -> bool from { each },
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+    // Bigger steps than this only make for more cache misses.
+    let share = std.num.min(memory_to_use(options) / 6, std.num.min(std.tasks.Tasks.width() * STEP, 1 << 30))
+    let meta = parquet.read_metadata(file)?
+    let schema = schema_of(meta)?
+    let grouped = q.group.len() > 0 || q.aggs.len() > 0
+    let check: Option<Test> = if q.filter is .Some(f) { .Some(prepare(f, schema)?) } else { .None }
+
+    let sides: Vec<Side> = []
+    for j in options.joins { sides.push(open_side(j)?) }
+    let wanted = file_columns(q, options.joins, schema, sides)
+    let source = Source { file, meta, schema, check, coded: columns_to_code(q, schema) }
+    for j in options.joins { for name in j.left_on { source.coded.retain { i => source.schema.fields[i].name != name } } }
+    let scan = Scan { groups: [], next: 0 }
+    let rows: u64 = 0
+    for g in 0..source.meta.row_groups.len() {
+        let group = source.meta.row_groups.get_view(g) ?? { fail parquet.Error.InvalidPage }
+        if source.check is .Some(t) { if !may_match(t, source.schema, source.meta, group) { continue } }
+        rows += group.num_rows.to_u64()
+        scan.groups.push((g, group_size(group, source.meta, source.check, wanted)))
+    }
+    let total: u64 = 0
+    for g in scan.groups { total += g.1 }
+
+    if sides.len() == 0 {
+        // A few rows per row group are never too many, and neither is a small file.
+        let few = if q.limit is .Some(k) { !grouped && q.joins.len() == 0 && q.having is .None && total / std.num.max(rows, 1) * k * std.num.max(scan.groups.len(), 1) <= share } else { false }
+        if few || total <= share {
+            let _ = each(query(file, q)?)
+            return
+        }
+    }
+
+    let (pid, nonce) = std.sys.Fs.temp_seed("bloodstream")
+    let dir = "${options.temp_dir}/bloodstream-${pid}-${nonce}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let st = Stage { share, dir: dir.clone(), expected: total, joins: [], key_at: [], plans: [], outputs: [] }
+    for i in 0..sides.len() { st.joins.push(load_side(options.joins, sides, i, q, share, dir)?) }
+    // What the joins give without any rows, which also finds mistakes before the real work starts.
+    let joined = arrow.RecordBatch.new_empty(source.schema.project(wanted)?)?
+    let pieces: Option<PiecePlan> = .None
+    if sides.len() == 0 {
+        let small = for j in q.joins { if j.batch.num_rows() > rows / std.num.max(scan.groups.len(), 1) { break false } } else { true }
+        if small { pieces = .Some(plan_pieces(joined, q)?) }
+    }
+    for i in 0..sides.len() { joined = join(joined, st.joins[i].empty, options.joins[i].left_on, options.joins[i].right_on, options.joins[i].kind)? }
+    for j in q.joins { joined = join(joined, j.batch, j.left_on, j.right_on, j.kind)? }
+    if grouped {
+        st.key_at = group_columns(joined, q.group)?
+        for a in q.aggs { st.outputs.push(plan_agg(joined, a, q.group.len() == 0, true, mut st.plans)?) }
+        if q.joins.len() == 0 {
+            let names: Vec<str> = []
+            for i in columns_needed(st.key_at, st.plans) { names.push(joined.schema().fields[i].name.clone()) }
+            st.keep = .Some(move names)
+        }
+    }
+
+    let room = share
+    while scan.next < scan.groups.len() && !st.done {
+        if sides.len() > 0 && st.joins[0].right is .Some(_) {
+            // Every row goes to disk first, whatever its size.
+            let key_at: Vec<u64> = []
+            let names = source.schema.project(wanted)?
+            for name in options.joins[0].left_on { key_at.push(names.index_of(name) ?? { fail Error.ColumnNotFound { name: name.clone() } }) }
+            let left = std.mem.take(mut st.joins[0].left) ?? { break }
+            let _ = read_and_deal(mut left, false, source, next_groups(mut scan, std.u64.MAX), wanted, q, .None, numbers(wanted.len()), key_at, st.joins[0].parts, st.joins[0].sieve)?
+            st.joins[0].left = .Some(move left)
+            break
+        }
+        let shares: Vec<Share> = if st.raw is .Some(_) && pieces is .Some(_) {
+            let (used, keys) = raw_columns(st)
+            let raw = std.mem.take(mut st.raw) ?? { break }
+            // Only summaries stay in memory, and those are small.
+            let out = read_and_deal(mut raw, false, source, next_groups(mut scan, share * 4), wanted, q, pieces, used, keys, st.total_parts, [])?
+            st.raw = .Some(move raw)
+            out
+        } else { read_shares(source, next_groups(mut scan, room), wanted, q, pieces)? }
+        let batches: Vec<arrow.RecordBatch> = []
+        let got: u64 = 0
+        for s in shares { got += match s { .Summed(x) => summary_size(x, st.plans), .Rows(b) => weigh(b) } }
+        // Only what comes out piles up, so go on with more at a time if that's little.
+        room = if got < share / 8 { share * 4 } else { share }
+        for s in move shares {
+            match s {
+                .Summed(x) => add_summary(mut st, move x)?,
+                .Rows(b) => batches.push(move b),
+            }
+        }
+        if batches.len() == 0 { continue }
+        if pieces is .Some(_) {
+            for b in move batches { add_joined(mut st, q, move b, each)? }
+        } else { add_rows(mut st, q, options.joins, 0, move batches, each)? }
+    }
+    for i in 0..sides.len() { finish_join(mut st, q, options.joins, i, each)? }
+    if grouped { finish_totals(mut st, q, joined, each)? }
+    finish_rows(mut st, q, if grouped { group_by(joined, q.group, q.aggs)? } else { move joined }, each)?
+}
+
+/// Bytes that a step works on for every core.
+priv const STEP: u64 = 16 << 20
+
+/// Bytes to use for everything together.
+priv fn memory_to_use(o: StreamOptions) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    if o.memory > 0 { return o.memory }
+    let found = std.u64.MAX
+    if first_number(small_file("/proc/meminfo")) is .Some(kib) { found = kib * 512 }
+    // A container's limit. Without one, the file says "max".
+    if first_number(small_file("/sys/fs/cgroup/memory.max")) is .Some(bytes) { found = std.num.min(found, bytes / 2) }
+    std.num.max(if found == std.u64.MAX { std.tasks.Tasks.width() * (512 << 20) } else { found }, 64 << 20)
+}
+
+priv fn small_file(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) ?? [] }
+
+/// The first number in some text, such as `MemTotal:  16384 kB`.
+priv fn first_number(text: [u8]) -> Option<u64> {
+    let from: u64 = 0
+    while from < text.len() && (text[from] < '0' || text[from] > '9') { from += 1 }
+    let to = from
+    while to < text.len() && to - from < 18 && text[to] >= '0' && text[to] <= '9' { to += 1 }
+    if from == to { return .None }
+    let out: u64 = 0
+    for c in text[from..to] { out = out * 10 + (c - '0').to_u64() }
+    .Some(out)
+}
+
+/// Row groups still to read, with a guess at their size in memory.
+priv struct Scan {
+    priv groups: Vec<(u64, u64)>,
+    priv next: u64,
+}
+
+/// As many row groups as go together in `share` bytes, and at least one.
+priv fn next_groups(mut s: Scan, share: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let size: u64 = 0
+    while s.next < s.groups.len() && (out.len() == 0 || size + s.groups[s.next].1 <= share) {
+        out.push(s.groups[s.next].0)
+        size += s.groups[s.next].1
+        s.next += 1
+    }
+    out
+}
+
+/// About how many bytes the columns a query needs take once decoded.
+priv fn group_size(g: parquet.RowGroup, meta: parquet.FileMetaData, check: Option<Test>, wanted: [u64]) -> u64 {
+    let at = wanted.to_vec()
+    if check is .Some(t) { test_columns(t, mut at) }
+    let seen: Vec<u64> = []
+    let total: u64 = 0
+    for i in at {
+        if seen.contains(i) { continue }
+        seen.push(i)
+        total += column_size(g, meta, i)
+    }
+    total
+}
+
+priv fn column_size(g: parquet.RowGroup, meta: parquet.FileMetaData, i: u64) -> u64 {
+    let leaves: Vec<u64> = []
+    parquet.leaf_ids(meta.columns[i], mut leaves)
+    let total: u64 = 0
+    for l in leaves {
+        let .Some(c) = g.columns.get_view(l) else { continue }
+        if c.meta_data is .Some(m) {
+            // A dictionary makes strings look smaller than they'll be, so count on a few bytes each.
+            let each: u64 = match m.phys_type { .Boolean => 1, .Int32 | .Float => 4, .Int64 | .Double => 8, _ => 24 }
+            total += std.num.max(std.num.max(m.total_uncompressed_size, 0).to_u64(), std.num.max(m.num_values, 0).to_u64() * each)
+        }
+    }
+    total
+}
+
+/// The file's columns to read, in file order.
+priv fn file_columns(q: Query, joins: [WithFile], schema: arrow.Schema, sides: [Side]) -> Vec<u64> {
+    let out = columns_used(q, schema)
+    for i in 0..schema.num_fields() {
+        let name = schema.fields[i].name.clone()
+        let needed = false
+        // A right column of the same name gets another one, which only happens if this one is there.
+        for j in joins { if j.left_on.contains(name) { needed = true } }
+        for s in sides { if s.schema.index_of(name) is .Some(_) { needed = true } }
+        if needed && !out.contains(i) { out.push(i) }
+    }
+    out.sort()
+    out
+}
+
+/// How far a query has got.
+priv struct Stage {
+    /// Bytes that any one step may hold on to.
+    priv share: u64,
+    priv dir: str,
+    /// A guess at the bytes to come in all.
+    priv expected: u64,
+    priv joins: Vec<Joining>,
+    /// The columns to keep after the last join with a file, if not all.
+    priv keep: Option<Vec<str>> = .None,
+    // Grouping.
+    priv key_at: Vec<u64>,
+    priv plans: Vec<Plan>,
+    priv outputs: Vec<Output>,
+    priv sums: Vec<Summary> = [],
+    priv loose: Vec<arrow.RecordBatch> = [],
+    priv totals_held: u64 = 0,
+    priv totals: Option<Spill> = .None,
+    /// Rows that aren't totalled yet, in the same parts.
+    priv raw: Option<Spill> = .None,
+    /// How many parts `totals` is dealt out to.
+    // ponytail: at most 1024, and each has to fit in memory. Deal parts out again if that's ever too few.
+    priv total_parts: u64 = 0,
+    /// The columns that summaries have.
+    priv sum_schema: Option<arrow.Schema> = .None,
+    // Sorting, and handing over.
+    priv rows: Vec<arrow.RecordBatch> = [],
+    priv rows_held: u64 = 0,
+    priv runs: Option<Spill> = .None,
+    priv run_count: u64 = 0,
+    /// The first row of every block in `runs`.
+    priv heads: Vec<arrow.RecordBatch> = [],
+    priv sent: u64 = 0,
+    priv any_sent: bool = false,
+    priv done: bool = false,
+}
+
+// ---- Joins ----
+
+/// The right side of a join with a file.
+priv struct Side {
+    priv meta: parquet.FileMetaData,
+    priv schema: arrow.Schema,
+}
+
+/// A join with a file: with all of its rows, or with both sides dealt out to disk by key.
+priv struct Joining {
+    priv whole: Option<arrow.RecordBatch>,
+    priv empty: arrow.RecordBatch,
+    priv parts: u64 = 0,
+    priv right: Option<Spill> = .None,
+    priv left: Option<Spill> = .None,
+    /// Bits for the right side's keys, so that left rows that can't match needn't go to disk. Empty
+    /// for joins that keep those.
+    priv sieve: Vec<std.sync.Atomic<u64>> = [],
+    priv waiting: Vec<arrow.RecordBatch> = [],
+    priv held: u64 = 0,
+}
+
+priv fn open_side(j: WithFile) -> Side fails { parquet.Error } {
+    let meta = parquet.read_metadata(j.file)?
+    let schema = schema_of(meta)?
+    Side { meta: move meta, schema: move schema }
+}
+
+/// Read a join's right side into memory, or if it's too big, onto disk.
+priv fn load_side(
+    joins: [WithFile], sides: [Side], number: u64, q: Query, share: u64, dir: str,
+) -> Joining needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+    let j: WithFile = joins[number]
+    let s: Side = sides[number]
+    let check: Option<Test> = if j.filter is .Some(f) { .Some(prepare(f, s.schema)?) } else { .None }
+    let wanted: Vec<u64> = []
+    for i in 0..s.schema.num_fields() {
+        let name = s.schema.fields[i].name.clone()
+        // Which of two columns with the same name gets renamed depends on both being there.
+        let shared = for k in 0..sides.len() { if k != number && sides[k].schema.index_of(name) is .Some(_) { break true } } else { false }
+        if shared || side_needs(name, j, q, joins) { wanted.push(i) }
+    }
+    let source = Source { file: j.file, meta: s.meta.clone(), schema: s.schema.clone(), check, coded: [] }
+    let scan = Scan { groups: [], next: 0 }
+    let total: u64 = 0
+    let rows: u64 = 0
+    for g in 0..source.meta.row_groups.len() {
+        let group = source.meta.row_groups.get_view(g) ?? { fail parquet.Error.InvalidPage }
+        if source.check is .Some(t) { if !may_match(t, source.schema, source.meta, group) { continue } }
+        rows += group.num_rows.to_u64()
+        let size = group_size(group, source.meta, source.check, wanted)
+        total += size
+        scan.groups.push((g, size))
+    }
+    let empty = arrow.RecordBatch.new_empty(source.schema.project(wanted)?)?
+    let out = Joining { whole: .None, empty: move empty }
+    let held: u64 = 0
+    let batches: Vec<arrow.RecordBatch> = []
+    let key_at: Vec<u64> = []
+    for name in j.right_on { key_at.push(column_index(out.empty, name)?) }
+    while scan.next < scan.groups.len() {
+        if out.right is .Some(_) {
+            let right = std.mem.take(mut out.right) ?? { break }
+            let _ = read_and_deal(mut right, true, source, next_groups(mut scan, std.u64.MAX), wanted, Query {}, .None, numbers(wanted.len()), key_at, out.parts, out.sieve)?
+            out.right = .Some(move right)
+            break
+        }
+        let shares = read_shares(source, next_groups(mut scan, share), wanted, Query {}, .None)?
+        for b in move shares {
+            if b is .Rows(x) {
+                held += weigh(x)
+                batches.push(move x)
+            }
+        }
+        if held <= share && (out.right is .None && scan.next == scan.groups.len()) { break }
+        if held <= share && scan.next < scan.groups.len() { continue }
+        if out.right is .None {
+            out.parts = parts_for(total, share)
+            if j.kind is .Inner {
+                // 16 bits or more for each key let about 1 in 100 of the others through.
+                let words: u64 = 1024
+                while words * 4 < rows && words * 16 <= share { words *= 2 }
+                out.sieve = Vec.zeroed_atomic_u64(words)
+            }
+            out.right = .Some(Spill { path: "${dir}/right${number}" })
+            out.left = .Some(Spill { path: "${dir}/left${number}" })
+        }
+        mark_keys(batches, key_at, out.sieve)
+        deal_onto(mut out.right, batches, key_at, out.parts, [])?
+        batches = []
+        held = 0
+    }
+    if out.right is .None { out.whole = .Some(if batches.len() == 0 { out.empty.slice(0, 0)? } else { concat(batches)? }) }
+    out
+}
+
+/// Whether anything after the join may use this right column.
+priv fn side_needs(name: str, j: WithFile, q: Query, joins: [WithFile]) -> bool {
+    if j.right_on.contains(name) { return true }
+    let grouped = q.group.len() > 0 || q.aggs.len() > 0
+    if !grouped && q.select.len() == 0 { return true }
+    let used: Vec<str> = q.group.clone()
+    for a in q.aggs { used.push(a.column.clone()) }
+    if !grouped {
+        for s in q.sort { used.push(s.column.clone()) }
+        for s in q.select { used.push(s.clone()) }
+        if q.having is .Some(f) { filter_columns(f, mut used) }
+    }
+    for o in q.joins {
+        for s in o.left_on { used.push(s.clone()) }
+        for f in o.batch.schema().fields { used.push(f.name.clone()) }
+    }
+    for o in joins { for s in o.left_on { used.push(s.clone()) } }
+    // The join may add `_right` to the name.
+    for u in used { if u.starts_with(name) { return true } }
+    false
+}
+
+priv fn filter_columns(f: Filter, mut out: Vec<str>) {
+    match f {
+        .Compare { column, .. } | .IsNull { column } | .NotNull { column } => out.push(column.clone()),
+        .All(fs) | .Any(fs) => { for g in fs { filter_columns(g, mut out) } }
+    }
+}
+
+/// [[deal_out]] for a spill that a struct holds.
+priv fn deal_onto(
+    mut to: Option<Spill>, batches: [arrow.RecordBatch], key_at: [u64], parts: u64, sieve: [std.sync.Atomic<u64>],
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let s = std.mem.take(mut to) ?? { return }
+    deal_out(mut s, batches, key_at, parts, sieve)?
+    to = .Some(move s)
+}
+
+/// Take rows through the joins from number `at` on, and then the rest of the query.
+priv fn add_rows(
+    mut st: Stage, q: Query, joins: [WithFile], at: u64, move batches: Vec<arrow.RecordBatch>, each: |arrow.RecordBatch| -> bool from { each },
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let spilled: Option<u64> = for i in at..joins.len() { if st.joins[i].whole is .None { break .Some(i) } } else { .None }
+    if spilled is .Some(i) {
+        for b in move batches {
+            b = join_wholes(st, q, joins, at, i, move b)?
+            st.joins[i].held += weigh(b)
+            st.joins[i].waiting.push(move b)
+        }
+        if st.joins[i].held > st.share { spill_left(mut st, joins[i], i)? }
+        return
+    }
+    let grouped = q.group.len() > 0 || q.aggs.len() > 0
+    // Each join hashes its whole right side again, which had better not outweigh the left.
+    let widest: u64 = 0
+    for i in at..joins.len() { if st.joins[i].whole is .Some(right) { widest = std.num.max(widest, right.num_rows()) } }
+    for j in q.joins { widest = std.num.max(widest, j.batch.num_rows()) }
+    let rows: u64 = 0
+    for b in batches { rows += b.num_rows() }
+    if batches.len() > 1 && widest > rows / batches.len() { batches = [concat(batches)?] }
+    let done = std.tasks.par_map_dynamic(batches, 1) { b =>
+        let got: Option<Share> = try finish_batch(st, q, joins, at, b, grouped)
+        got
+    }
+    let k: u64 = 0
+    for d in move done {
+        match d ?? finish_batch(st, q, joins, at, batches[k], grouped)? {
+            .Summed(x) => add_summary(mut st, move x)?,
+            .Rows(b) => add_joined(mut st, q, move b, each)?,
+        }
+        k += 1
+    }
+}
+
+/// Take a batch through joins `from` to `to`, whose right sides are in memory.
+priv fn join_wholes(
+    st: Stage, q: Query, joins: [WithFile], from: u64, to: u64, move b: arrow.RecordBatch,
+) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    for i in from..to {
+        let j: WithFile = joins[i]
+        if st.joins[i].whole is .Some(right) { b = join_for(b, right, j.left_on, j.right_on, j.kind, kept_after(st, i))? }
+    }
+    b
+}
+
+priv fn kept_after(st: Stage, join: u64) -> Option<Vec<str>> { if join + 1 == st.joins.len() { st.keep.clone() } else { .None } }
+
+/// Take a batch through every join left, and group it if that helps.
+priv fn finish_batch(
+    st: Stage, q: Query, joins: [WithFile], at: u64, b: arrow.RecordBatch, grouped: bool,
+) -> Share needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let out = join_wholes(st, q, joins, at, joins.len(), b.slice(0, b.num_rows())?)?
+    for j in q.joins { out = join(out, j.batch, j.left_on, j.right_on, j.kind)? }
+    if grouped { if summarize(out, [], st.key_at, st.plans, false)? is .Some(s) { return .Summed(s) } }
+    .Rows(move out)
+}
+
+priv fn spill_left(mut st: Stage, j: WithFile, i: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let waiting = std.mem.take(mut st.joins[i].waiting)
+    st.joins[i].held = 0
+    if waiting.len() == 0 { return }
+    let key_at: Vec<u64> = []
+    for name in j.left_on { key_at.push(column_index(waiting[0], name)?) }
+    let left = std.mem.take(mut st.joins[i].left)
+    deal_onto(mut left, waiting, key_at, st.joins[i].parts, st.joins[i].sieve)?
+    st.joins[i].left = move left
+}
+
+/// Join what was dealt out, part by part.
+priv fn finish_join(
+    mut st: Stage, q: Query, joins: [WithFile], i: u64, each: |arrow.RecordBatch| -> bool from { each },
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    if st.joins[i].whole is .Some(_) { return }
+    let j: WithFile = joins[i]
+    spill_left(mut st, j, i)?
+    let left = std.mem.take(mut st.joins[i].left) ?? { return }
+    let right = std.mem.take(mut st.joins[i].right) ?? { return }
+    if left.blocks.len() == 0 { return }
+    let left_file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(left.path))?
+    defer { let _ = try std.ReadMap.close(move left_file) }
+    let right_file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(right.path))?
+    defer { let _ = try std.ReadMap.close(move right_file) }
+    let parts = st.joins[i].parts
+    let sizes: Vec<u64> = Vec.filled(parts, 0)
+    for b in left.blocks { sizes[b.part] += b.len }
+    for b in right.blocks { sizes[b.part] += b.len }
+    let next: u64 = 0
+    while next < parts && !st.done {
+        let some: Vec<u64> = []
+        let size: u64 = 0
+        while next < parts && (some.len() == 0 || size + sizes[next] <= st.share) {
+            size += sizes[next]
+            some.push(next)
+            next += 1
+        }
+        if some.len() == 1 {
+            join_in_turns(mut st, q, joins, i, left_file.view_of(), left, right_file.view_of(), right, some[0], each)?
+        } else {
+            let joined = join_some(st, i, j, left_file.view_of(), left, right_file.view_of(), right, some)?
+            add_rows(mut st, q, joins, i + 1, move joined, each)?
+        }
+    }
+}
+
+/// Join several parts at the same time.
+priv fn join_some(
+    st: Stage, i: u64, j: WithFile, left_file: [u8], left: Spill, right_file: [u8], right: Spill, parts: [u64],
+) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let empty: arrow.RecordBatch = st.joins[i].empty
+    let keep = kept_after(st, i)
+    let done = std.tasks.par_map_dynamic(parts, 1) { p =>
+        let b: Option<Vec<arrow.RecordBatch>> = try join_part(left_file, right_file, left, right, p, j, empty, keep)
+        b
+    }
+    let out: Vec<arrow.RecordBatch> = []
+    let k: u64 = 0
+    for d in move done {
+        out.append_move(d ?? join_part(left_file, right_file, left, right, parts[k], j, empty, keep)?)
+        k += 1
+    }
+    out
+}
+
+/// Join a part that's too big to go along with others.
+priv fn join_in_turns(
+    mut st: Stage, q: Query, joins: [WithFile], i: u64, left_file: [u8], left: Spill, right_file: [u8], right: Spill, part: u64,
+    each: |arrow.RecordBatch| -> bool from { each },
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let j: WithFile = joins[i]
+    let keep = kept_after(st, i)
+    let ls = bundles(left, part, st.share)
+    // Rows with one key can't be dealt out further. An inner join can still take them in turns.
+    // ponytail: a left join holds all right rows of a part at once. Track matches if that's ever too much.
+    let rs = bundles(right, part, if j.kind is .Inner { st.share } else { std.u64.MAX })
+    if rs.len() == 0 {
+        if j.kind is .Inner { return }
+        rs.push([])
+    }
+    for r in rs {
+        let side = if r.len() == 0 { st.joins[i].empty.slice(0, 0)? } else { concat(read_blocks(right_file, r)?)? }
+        for l in ls {
+            if st.done { return }
+            let b = join_for(concat(read_blocks(left_file, l)?)?, side, j.left_on, j.right_on, j.kind, keep)?
+            add_rows(mut st, q, joins, i + 1, [move b], each)?
+        }
+    }
+}
+
+/// Both sides of one part joined, or nothing.
+priv fn join_part(
+    left_file: [u8], right_file: [u8], left: Spill, right: Spill, p: u64, j: WithFile, empty: arrow.RecordBatch, keep: Option<Vec<str>>,
+) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let ls = bundles(left, p, std.u64.MAX)
+    let rs = bundles(right, p, std.u64.MAX)
+    if ls.len() == 0 || (rs.len() == 0 && j.kind is .Inner) { return [] }
+    let side = if rs.len() == 0 { empty.slice(0, 0)? } else { concat(read_blocks(right_file, rs[0])?)? }
+    [join_for(concat(read_blocks(left_file, ls[0])?)?, side, j.left_on, j.right_on, j.kind, keep)?]
+}
+
+/// The blocks of one part, in groups of about `most` bytes.
+priv fn bundles(s: Spill, part: u64, most: u64) -> Vec<Vec<Block>> {
+    let out: Vec<Vec<Block>> = []
+    let size: u64 = 0
+    for b in s.blocks {
+        if b.part != part { continue }
+        if out.len() == 0 || size + b.len > most {
+            out.push([])
+            size = 0
+        }
+        let last = out.len() - 1
+        out[last].push(b)
+        size += b.len
+    }
+    out
+}
+
+// ---- Groups ----
+
+/// Take rows that are past every join.
+priv fn add_joined(
+    mut st: Stage, q: Query, move b: arrow.RecordBatch, each: |arrow.RecordBatch| -> bool from { each },
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    if st.plans.len() == 0 && st.key_at.len() == 0 { return add_result(mut st, q, move b, each)? }
+    st.totals_held += weigh(b)
+    st.loose.push(move b)
+    if st.totals_held > st.share { settle_totals(mut st, false)? }
+}
+
+priv fn add_summary(mut st: Stage, move s: Summary) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    st.totals_held += summary_size(s, st.plans)
+    st.sums.push(move s)
+    if st.totals_held > st.share { settle_totals(mut st, false)? }
+}
+
+priv fn summary_size(s: Summary, plans: [Plan]) -> u64 { weigh(s.rows) + s.groups * plans.len() * 16 }
+
+/// Total up what came in so far. If that hardly helps, or with `spill`, it goes to disk.
+priv fn settle_totals(mut st: Stage, spill: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let parts = std.mem.take(mut st.sums)
+    let loose = std.mem.take(mut st.loose)
+    st.totals_held = 0
+    let (key_at, plans) = (st.key_at.clone(), st.plans.clone())
+    if st.totals is .None {
+        // Rows take less room than totals when hardly any share a group.
+        let hopeless = parts.len() == 0 && !spill && stay_varied(loose, key_at, plans, st.share / 2)?
+        if hopeless { st.sum_schema = .Some(thin_schema(loose[0], key_at, plans)) } else {
+            if loose.len() > 0 { if summarize(concat(loose)?, [], key_at, plans, true)? is .Some(s) { parts.push(move s) } }
+            loose = []
+            if parts.len() == 0 { return }
+            let s = fold_summaries(move parts, key_at, plans)?
+            let size = summary_size(s, plans)
+            if !spill && size <= st.share / 2 {
+                st.totals_held = size
+                st.sums.push(move s)
+                return
+            }
+            st.sum_schema = .Some(s.rows.schema().to_owned())
+            parts = [move s]
+        }
+        st.total_parts = parts_for(st.expected, st.share)
+        st.totals = .Some(Spill { path: "${st.dir}/groups" })
+        st.raw = .Some(Spill { path: "${st.dir}/rows" })
+    }
+    let flats: Vec<arrow.RecordBatch> = []
+    for s in parts { flats.push(flatten(s, key_at, plans)?) }
+    let to = std.mem.take(mut st.totals)
+    deal_onto(mut to, flats, numbers(key_at.len()), st.total_parts, [])?
+    st.totals = move to
+    let (used, keys) = raw_columns(st)
+    let thin: Vec<arrow.RecordBatch> = []
+    for b in move loose { thin.push(b.project(used)?) }
+    let raw = std.mem.take(mut st.raw)
+    deal_onto(mut raw, thin, keys, st.total_parts, [])?
+    st.raw = move raw
+}
+
+/// Whether the totals of some rows would take more than `most` bytes, going by a sixteenth of the keys.
+priv fn stay_varied(batches: [arrow.RecordBatch], key_at: [u64], plans: [Plan], most: u64) -> bool needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    if key_at.len() == 0 || batches.len() == 0 { return false }
+    let some = std.tasks.par_map_dynamic(batches, 1) { b =>
+        let rows: Vec<u64> = []
+        let at: u64 = 0
+        for h in hash_rows(b, key_at, 0, b.num_rows()) {
+            if h >> 43 & 15 == 0 { rows.push(at) }
+            at += 1
+        }
+        let got: Option<arrow.RecordBatch> = try gather_batch(b, rows)
+        got
+    }
+    let picked: Vec<arrow.RecordBatch> = []
+    for b in move some { picked.push(b ?? { return false }) }
+    let s = summarize(concat(picked)?, [], key_at, plans, true)? ?? { return false }
+    summary_size(s, plans) * 16 > most
+}
+
+/// The types that a summary of `b` has, with `Null` for columns it doesn't need.
+priv fn thin_schema(b: arrow.RecordBatch, key_at: [u64], plans: [Plan]) -> arrow.Schema {
+    let used = columns_needed(key_at, plans)
+    let fields: Vec<arrow.Field> = []
+    for i in 0..b.num_columns() {
+        let f = b.schema().fields[i].clone()
+        if !used.contains(i) { f.data_type = .Null }
+        fields.push(move f)
+    }
+    arrow.Schema.new(move fields)
+}
+
+/// The columns that go to `raw`, and where the keys are in those.
+priv fn raw_columns(st: Stage) -> (Vec<u64>, Vec<u64>) {
+    let used = columns_needed(st.key_at, st.plans)
+    let keys: Vec<u64> = []
+    for i in st.key_at { keys.push(used.index_of(i) ?? 0) }
+    (used, keys)
+}
+
+/// Hand every group on, with its aggregates.
+priv fn finish_totals(
+    mut st: Stage, q: Query, empty: arrow.RecordBatch, each: |arrow.RecordBatch| -> bool from { each },
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    if st.totals is .None {
+        if st.sums.len() == 0 {
+            let loose = std.mem.take(mut st.loose)
+            return add_result(mut st, q, group_by(if loose.len() == 0 { empty.slice(0, 0)? } else { concat(loose)? }, q.group, q.aggs)?, each)?
+        }
+        settle_totals(mut st, false)?
+        if st.totals is .None {
+            let sums = std.mem.take(mut st.sums)
+            return add_result(mut st, q, merge_summaries(move sums, st.key_at, q.aggs, st.plans, st.outputs)?, each)?
+        }
+    }
+    settle_totals(mut st, true)?
+    let s = std.mem.take(mut st.totals) ?? { return }
+    let raw = std.mem.take(mut st.raw) ?? { return }
+    let schema = std.mem.take(mut st.sum_schema) ?? { return }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(s.path))?
+    defer { let _ = try std.ReadMap.close(move map) }
+    let raw_map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(raw.path))?
+    defer { let _ = try std.ReadMap.close(move raw_map) }
+    let sizes: Vec<u64> = Vec.filled(st.total_parts, 0)
+    for b in s.blocks { sizes[b.part] += b.len }
+    for b in raw.blocks { sizes[b.part] += b.len }
+    let next: u64 = 0
+    while next < st.total_parts && !st.done {
+        let parts: Vec<u64> = []
+        let size: u64 = 0
+        while next < st.total_parts && (parts.len() == 0 || size + sizes[next] <= st.share) {
+            size += sizes[next]
+            if sizes[next] > 0 { parts.push(next) }
+            next += 1
+        }
+        let (key_at, plans, outputs) = (st.key_at.clone(), st.plans.clone(), st.outputs.clone())
+        let done = std.tasks.par_map_dynamic(parts, 1) { p =>
+            let b: Option<arrow.RecordBatch> = try finish_part(map.view_of(), s, raw_map.view_of(), raw, p, schema, key_at, q.aggs, plans, outputs)
+            b
+        }
+        let at: u64 = 0
+        for d in move done {
+            let b = d ?? finish_part(map.view_of(), s, raw_map.view_of(), raw, parts[at], schema, key_at, q.aggs, plans, outputs)?
+            at += 1
+            add_result(mut st, q, move b, each)?
+        }
+    }
+}
+
+priv fn finish_part(
+    file: [u8], s: Spill, raw_file: [u8], raw: Spill, part: u64, schema: arrow.Schema, key_at: [u64], aggs: [Agg], plans: [Plan], outputs: [Output],
+) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let sums: Vec<Summary> = []
+    for b in s.blocks { if b.part == part { sums.push(unflatten(read_block(file, b)?, schema, key_at, plans)?) } }
+    let rows: Vec<arrow.RecordBatch> = []
+    for b in raw.blocks { if b.part == part { rows.push(read_block(raw_file, b)?) } }
+    if rows.len() > 0 {
+        let used = columns_needed(key_at, plans)
+        let thin = concat(rows)?
+        rows = []
+        let n = thin.num_rows()
+        let cols: Vec<arrow.Array> = []
+        for i in 0..schema.num_fields() { cols.push(arrow.Array.Null(arrow.NullArray.new(n))) }
+        for k in 0..used.len() { cols[used[k]] = thin.column(k).slice(0, n)? }
+        if summarize(with_columns(schema, move cols, n)?, [], key_at, plans, true)? is .Some(x) { sums.push(move x) }
+    }
+    merge_summaries(move sums, key_at, aggs, plans, outputs)?
+}
+
+// ---- Sorting, and handing over ----
+
+/// Take rows that only need `having`, `sort`, `limit` and `select`.
+priv fn add_result(
+    mut st: Stage, q: Query, move b: arrow.RecordBatch, each: |arrow.RecordBatch| -> bool from { each },
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    if st.done { return }
+    if q.having is .Some(f) { b = filter_batch(b, f)? }
+    if b.num_rows() == 0 { return }
+    if q.sort.len() == 0 { return send(mut st, q, move b, each)? }
+    st.rows_held += weigh(b)
+    st.rows.push(move b)
+    if st.rows_held <= st.share { return }
+    if q.limit is .Some(k) {
+        let rows = std.mem.take(mut st.rows)
+        let all = concat(rows)?
+        rows = []
+        let best = if k < all.num_rows() { gather_batch(all, first_rows(all, q.sort, k)?)? } else { move all }
+        st.rows_held = weigh(best)
+        st.rows.push(move best)
+        if st.rows_held <= st.share / 2 { return }
+    }
+    spill_run(mut st, q)?
+}
+
+/// Sort the rows in hand and put them on disk in blocks.
+priv fn spill_run(mut st: Stage, q: Query) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let rows = std.mem.take(mut st.rows)
+    let size = std.num.max(st.rows_held, 1)
+    st.rows_held = 0
+    if rows.len() == 0 { return }
+    let all = concat(rows)?
+    rows = []
+    let n = all.num_rows()
+    if n == 0 { return }
+    let order = sort_indices(all, q.sort)?
+    // Merging holds about a block of every run, on top of those it reads next.
+    let runs = st.expected / st.share + 2
+    let block = std.num.max(st.share / (2 * runs), 1 << 12)
+    let step = std.num.max((n.to_f64() * (block.to_f64() / size.to_f64())).to_u64(), 1)
+    let jobs: Vec<(u64, Vec<u64>)> = []
+    let firsts: Vec<u64> = []
+    let at: u64 = 0
+    while at < n {
+        firsts.push(order[at])
+        jobs.push((st.run_count, order[at..std.num.min(at + step, n)].to_vec()))
+        at += step
+    }
+    let to = std.mem.take(mut st.runs) ?? Spill { path: "${st.dir}/runs" }
+    spill_rows(mut to, all, jobs)?
+    st.runs = .Some(move to)
+    st.heads.push(gather_batch(all, firsts)?)
+    st.run_count += 1
+}
+
+/// Part of a sorted run that's in memory.
+priv struct Loaded {
+    /// Blocks count up through the runs.
+    priv block: u64,
+    priv batch: arrow.RecordBatch,
+}
+
+/// Hand over what's left. `empty` has the result's columns before `select`.
+priv fn finish_rows(
+    mut st: Stage, q: Query, empty: arrow.RecordBatch, each: |arrow.RecordBatch| -> bool from { each },
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    if !st.done && st.rows.len() > 0 {
+        if st.runs is .None {
+            let parts = std.mem.take(mut st.rows)
+            let all = concat(parts)?
+            parts = []
+            let rows = match q.limit { .Some(k) => first_rows(all, q.sort, k)?, .None => sort_indices(all, q.sort)? }
+            send(mut st, q, gather_batch(all, rows)?, each)?
+        } else { spill_run(mut st, q)? }
+    }
+    if st.runs is .Some(_) && !st.done { merge_runs(mut st, q, each)? }
+    if !st.any_sent {
+        let _ = each(selected(empty.slice(0, 0)?, q)?)
+        st.any_sent = true
+    }
+}
+
+/// Merge the sorted runs.
+///
+/// Blocks are read in the order of their first rows. Whatever sorts before the first row of the
+/// next block can't be beaten by anything still on disk, so it goes out.
+priv fn merge_runs(
+    mut st: Stage, q: Query, each: |arrow.RecordBatch| -> bool from { each },
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let s = std.mem.take(mut st.runs) ?? { return }
+    let firsts = std.mem.take(mut st.heads)
+    let heads = concat(firsts)?
+    let turns = sort_indices(heads, q.sort)?
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(s.path))?
+    defer { let _ = try std.ReadMap.close(move map) }
+    let loaded: Vec<Loaded> = []
+    let next: u64 = 0
+    while !st.done && (next < turns.len() || loaded.len() > 0) {
+        let held: u64 = 0
+        for l in loaded { held += weigh(l.batch) }
+        let ids: Vec<u64> = []
+        let blocks: Vec<Block> = []
+        while next < turns.len() && (ids.len() == 0 || held + s.blocks[turns[next]].len <= st.share) {
+            held += s.blocks[turns[next]].len
+            ids.push(turns[next])
+            blocks.push(s.blocks[turns[next]])
+            next += 1
+        }
+        let k: u64 = 0
+        let fresh = read_blocks(map.view_of(), blocks)?
+        for b in move fresh {
+            loaded.push(Loaded { block: ids[k], batch: move b })
+            k += 1
+        }
+        // Equal rows keep the order of the runs, which is the order of the blocks.
+        loaded.sort_by { a, b => a.block.cmp(b.block) }
+        let batches: Vec<arrow.RecordBatch> = []
+        let starts: Vec<u64> = [0]
+        let marker: Option<u64> = .None
+        let rows: u64 = 0
+        for l in loaded {
+            if next < turns.len() && marker is .None && l.block > turns[next] {
+                marker = .Some(rows)
+                batches.push(gather_batch(heads, [turns[next]])?)
+                rows += 1
+                starts[starts.len() - 1] = rows
+            }
+            batches.push(l.batch.slice(0, l.batch.num_rows())?)
+            rows += l.batch.num_rows()
+            starts.push(rows)
+        }
+        if next < turns.len() && marker is .None {
+            marker = .Some(rows)
+            batches.push(gather_batch(heads, [turns[next]])?)
+            rows += 1
+        }
+        let all = concat(batches)?
+        batches = []
+        let order = sort_indices(all, q.sort)?
+        let ready = if marker is .Some(m) { order.index_of(m) ?? order.len() } else { order.len() }
+        // What goes out of a block is always its first rows.
+        let gone: Vec<u64> = Vec.filled(loaded.len(), 0)
+        let counts = std.tasks.par_map_dynamic(chunks(ready), 1) { c =>
+            let own: Vec<u64> = Vec.filled(starts.len(), 0)
+            for r in order[c * CHUNK..chunk_end(c, ready)] { own[first_above(starts, r) - 1] += 1 }
+            own
+        }
+        for c in counts { for i in 0..gone.len() { gone[i] += c[i] } }
+        let left: Vec<Loaded> = []
+        let at: u64 = 0
+        for l in move loaded {
+            let n = l.batch.num_rows()
+            if gone[at] < n { left.push(Loaded { block: l.block, batch: l.batch.into_slice(gone[at], n - gone[at])? }) }
+            at += 1
+        }
+        loaded = move left
+        if q.limit is .Some(k) { ready = std.num.min(ready, k - st.sent) }
+        if ready > 0 { send(mut st, q, gather_batch(all, order[0..ready])?, each)? }
+    }
+}
+
+/// Hand over rows that are ready.
+priv fn send(
+    mut st: Stage, q: Query, move b: arrow.RecordBatch, each: |arrow.RecordBatch| -> bool from { each },
+) fails { Error, arrow.Error } {
+    if q.limit is .Some(k) {
+        let left = k - st.sent
+        if left <= b.num_rows() {
+            b = b.into_slice(0, left)?
+            st.done = true
+        }
+    }
+    st.sent += b.num_rows()
+    st.any_sent = true
+    if !each(selected(move b, q)?) { st.done = true }
+}
+
+priv fn selected(move b: arrow.RecordBatch, q: Query) -> arrow.RecordBatch fails { Error, arrow.Error } {
+    if q.select.len() == 0 { return b }
+    let at: Vec<u64> = []
+    for name in q.select { at.push(column_index(b, name)?) }
+    b.project(at)?
+}
