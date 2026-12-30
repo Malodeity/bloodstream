@@ -300,6 +300,50 @@ pub fn concat(batches: [arrow.RecordBatch]) -> arrow.RecordBatch needs { std.tas
     arrow.RecordBatch.with_row_count(move schema, move cols, rows)?
 }
 
+/// Columns that aren't in a batch yet, as those can't be taken out of one again.
+priv struct Columns {
+    priv schema: arrow.Schema,
+    priv arrays: Vec<arrow.Array>,
+    priv rows: u64,
+}
+
+priv fn whole(move c: Columns) -> arrow.RecordBatch fails { arrow.Error } { with_columns(c.schema, move c.arrays, c.rows)? }
+
+/// [[concat]], but letting go of each part's columns as soon as they're copied, so that there are never
+/// two of everything in memory.
+priv fn gather_up(move parts: Vec<Columns>) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } { whole(gather_columns(move parts)?)? }
+
+priv fn gather_columns(move parts: Vec<Columns>) -> Columns needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    if parts.len() == 0 { return Columns { schema: arrow.Schema.new([]), arrays: [], rows: 0 } }
+    if parts.len() == 1 { return parts.pop() ?? { fail Error.SchemaMismatch } }
+    let schema = parts[0].schema.clone()
+    let rows: u64 = 0
+    for p in parts {
+        rows += p.rows
+        for i in 0..schema.num_fields() { if p.schema.fields[i].nullable { schema.fields[i].nullable = true } }
+    }
+    let out: Vec<arrow.Array> = []
+    let step = std.num.max(schema.num_fields() / 8, 1)
+    while out.len() < schema.num_fields() {
+        let first = out.len()
+        let some: Vec<Vec<arrow.RecordBatch>> = []
+        for i in first..std.num.min(first + step, schema.num_fields()) {
+            let one = arrow.Schema.new([schema.fields[i].clone()])
+            let column: Vec<arrow.RecordBatch> = []
+            for k in 0..parts.len() {
+                column.push(with_columns(one, [std.mem.replace(mut parts[k].arrays[i], .Null(arrow.NullArray.new(0)))], parts[k].rows)?)
+            }
+            some.push(move column)
+        }
+        let done = std.tasks.par_map_dynamic(numbers(some.len()), 1) { i =>
+            let a: Option<arrow.Array> = try concat_column(some[i], 0, rows)
+            a
+        }
+        for a in move done { out.push(a ?? concat_column(some[out.len() - first], 0, rows)?) }
+    }
+    Columns { schema: move schema, arrays: move out, rows }
+}
+
 priv fn concat_column(batches: [arrow.RecordBatch], c: u64, rows: u64) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     if batches[0].column(c) is .Primitive(_) | .Binary(_) | .FixedSizeBinary(_) { return concat_flat(batches, c, rows)? }
     let parts: Vec<arrow.Array> = []

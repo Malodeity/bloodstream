@@ -76,7 +76,7 @@ bloodstream.query_each(file.view_of(), q, bloodstream.StreamOptions { memory: 2 
 ```
 
 Sorts, groups and joins that don't fit in `memory` move to temporary files in `temp_dir` (`/var/tmp`
-unless you set it). `memory` is a target in bytes, not a hard cap. Left at 0, it's half the machine's
+unless you set it, or `C:\Windows\Temp` on Windows). `memory` is a target in bytes, not a hard cap. Left at 0, it's half the machine's
 memory where that can be read (Linux, containers included), and 512 MB for each core elsewhere. To join with another file
 that may be too big for memory, list it in `StreamOptions.joins`.
 
@@ -125,8 +125,10 @@ std.sys.Fs.write_atomic("top.parquet", bloodstream.write_parquet(top)?)?
 - **Checksums:** page CRCs aren't checked, so some corruption inside a page goes unnoticed.
 - **Memory:** only `query_each` and `query_to` handle data that doesn't fit, and only from Parquet. They
   read whole row groups, so a file with huge ones needs more memory.
-- **GPU:** not used. Blood v0.0.26 has no way to run work on one: its `gpu` package is an interface with
-  a simulator behind it. Metal, the way in on a Mac, also has no 64-bit floats, so sums of them would differ.
+- **Platforms:** tested on macOS (Apple silicon) only. The code compiles for Linux and for Windows on x86-64
+  and ARM64, but hasn't been run or timed there. Blood itself calls Windows experimental.
+- **GPU:** not used. Blood's `gpu` package is an interface with a simulator behind it. Metal can be called
+  through Blood's C interface, which nobody has tried here yet. It has no 64-bit floats, so sums of them would differ.
   More cores and memory are picked up without any setting.
 
 ## Checks

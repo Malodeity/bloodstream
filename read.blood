@@ -45,41 +45,132 @@ pub fn read_parquet(
     columns: [str],
 ) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let meta = parquet.read_metadata(file)?
+    let picked = pick_columns(meta, columns)?
+    let schema = schema_of(meta)?.project(picked)?
+    let out: Vec<arrow.RecordBatch> = []
+    for p in move read_loose(file, meta, schema, numbers(meta.row_groups.len()), picked)? { out.push(whole(move p)?) }
+    if out.is_empty() { out.push(arrow.RecordBatch.new_empty(move schema)?) }
+    out
+}
+
+/// [[read_parquet]] with every row in one batch. Faster than a [[concat]] afterwards, and takes about
+/// half the memory.
+pub fn read_table(
+    file: [u8],
+    columns: [str],
+) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+    let meta = parquet.read_metadata(file)?
+    let picked = pick_columns(meta, columns)?
+    let schema = schema_of(meta)?.project(picked)?
+    read_all(file, meta, schema, numbers(meta.row_groups.len()), picked)?
+}
+
+priv fn pick_columns(meta: parquet.FileMetaData, columns: [str]) -> Vec<u64> fails { Error } {
+    if columns.len() == 0 { return numbers(meta.columns.len()) }
     let picked: Vec<u64> = []
-    if columns.len() == 0 {
-        for i in 0..meta.columns.len() { picked.push(i) }
-    }
     for name in columns {
         let at = for i in 0..meta.columns.len() {
             if meta.columns[i].name == name { break i }
         } else { fail Error.ColumnNotFound { name: name.clone() } }
         picked.push(at)
     }
-    let fields: Vec<arrow.Field> = []
-    for i in picked {
-        fields.push(parquet.arrow_field(meta, meta.columns.get_view(i) ?? { fail parquet.Error.InvalidPage })?)
-    }
-    let schema = arrow.Schema.new(move fields)
+    picked
+}
+
+/// Columns `picked` of row groups `groups`, a part for each group.
+priv fn read_loose(
+    file: [u8], meta: parquet.FileMetaData, schema: arrow.Schema, groups: [u64], picked: [u64],
+) -> Vec<Columns> needs { std.tasks.Tasks } fails { parquet.Error, arrow.Error } {
     // Every column of every row group is a task of its own.
     let jobs: Vec<(u64, u64)> = []
-    for rg in 0..meta.row_groups.len() { for i in picked { jobs.push((rg, i)) } }
+    for rg in groups { for i in picked { jobs.push((rg, i)) } }
     let done = std.tasks.par_map_dynamic(jobs, 1) { j =>
         let a: Option<arrow.Array> = try parquet.read_column(file, meta, j.0, j.1)
         a
     }
-    let out: Vec<arrow.RecordBatch> = []
+    let out: Vec<Columns> = []
     let cols: Vec<arrow.Array> = []
-    let rg: u64 = 0
     for r in move done {
         // A task can't pass on several kinds of error, so a failed column runs again here to raise its own.
+        let rg = groups[out.len()]
         cols.push(r ?? parquet.read_column(file, meta, rg, picked[cols.len()])?)
         if cols.len() == picked.len() {
-            out.push(arrow.RecordBatch.with_row_count(
-                schema.clone(), std.mem.take(mut cols), meta.row_groups[rg].num_rows.to_u64(),
-            )?)
-            rg += 1
+            out.push(Columns { schema: schema.clone(), arrays: std.mem.take(mut cols), rows: meta.row_groups[rg].num_rows.to_u64() })
         }
     }
-    if out.is_empty() { out.push(arrow.RecordBatch.new_empty(move schema)?) }
     out
+}
+
+/// Columns `picked` of row groups `groups`, end to end. `schema` is for those columns.
+priv fn read_all(
+    file: [u8], meta: parquet.FileMetaData, schema: arrow.Schema, groups: [u64], picked: [u64],
+) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+    let rows: u64 = 0
+    for g in groups { rows += meta.row_groups[g].num_rows.to_u64() }
+    // Numbers go straight to their place, for which row groups have to be of one size.
+    let size: u64 = if groups.len() > 1 { meta.row_groups[groups[0]].num_rows.to_u64() } else { 0 }
+    for i in 0..groups.len() {
+        let n = meta.row_groups[groups[i]].num_rows.to_u64()
+        if n > size || n == 0 || n < size && i + 1 < groups.len() { size = 0 }
+    }
+    let placed: Vec<Option<arrow.Array>> = if size == 0 { [] } else {
+        std.tasks.par_map_dynamic(picked, 1) { i => read_placed(file, meta, groups, i, size, rows) }
+    }
+    let rest: Vec<u64> = []
+    for k in 0..picked.len() { if k >= placed.len() || placed[k] is .None { rest.push(k) } }
+    if rest.len() == picked.len() {
+        if groups.len() == 0 { return arrow.RecordBatch.new_empty(schema.clone())? }
+        return gather_up(read_loose(file, meta, schema, groups, picked)?)?
+    }
+    let others: Vec<arrow.Array> = []
+    if rest.len() > 0 {
+        let at: Vec<u64> = rest.map { k => picked[k] }
+        others = gather_columns(read_loose(file, meta, schema.project(rest)?, groups, at)?)?.arrays
+    }
+    let cols: Vec<arrow.Array> = []
+    let next: u64 = 0
+    for p in move placed {
+        if p is .Some(_) { cols.push(p ?? .Null(arrow.NullArray.new(0))) } else {
+            cols.push(std.mem.replace(mut others[next], .Null(arrow.NullArray.new(0))))
+            next += 1
+        }
+    }
+    with_columns(schema, move cols, rows)?
+}
+
+/// One column of `groups`, which have `size` rows each, or less for the last. `None` if it has to be
+/// read another way, or fails.
+priv fn read_placed(
+    file: [u8], meta: parquet.FileMetaData, groups: [u64], col: u64, size: u64, rows: u64,
+) -> Option<arrow.Array> needs { std.tasks.Tasks } {
+    let width = parquet.plain_width(meta, col)?
+    let data: Vec<u8> = Vec.filled(rows * width, 0)
+    let masks = std.sync.Mutex.new<Vec<(u64, Vec<u8>)>>([])
+    let failed = std.sync.Atomic.new<u64>(0)
+    std.tasks.par_for_chunks_mut(mut data.slice_mut(0, rows * width), size * width) { k, mut dst =>
+        if failed.load(.Relaxed) == 0 {
+            let got: Option<Option<Vec<u8>>> = try parquet.read_into(file, meta, groups[k], col, mut dst)
+            if got is .Some(.Some(bits)) {
+                if bits.len() > 0 { masks.with { mut m => m.push((k, bits.clone())) } }
+            } else { failed.store(1, .Relaxed) }
+        }
+    }
+    let found = masks.into_inner()
+    if failed.into_inner() > 0 || found.len() > 0 && size % 8 != 0 { return .None }
+    let nulls = arrow.NullBuffer.none(rows)
+    if found.len() > 0 {
+        let bits: Vec<u8> = Vec.filled((rows + 7) / 8, 255)
+        for (k, own) in found { let _ = std.slice.copy_bytes(mut bits[k * size / 8..k * size / 8 + own.len()], own) }
+        let made: Option<arrow.NullBuffer> = try arrow.NullBuffer.from_buffer(buffer_of(move bits), 0, rows)
+        nulls = made?
+    }
+    let field: Option<arrow.Field> = try parquet.arrow_field(meta, meta.columns.get_view(col)?)
+    let a: Option<arrow.PrimitiveArray> = try arrow.PrimitiveArray.from_parts((field?).data_type.clone(), buffer_of(move data), move nulls, 0, rows)
+    .Some(.Primitive(a?))
+}
+
+priv fn no_rows(move schema: arrow.Schema) -> Columns fails { arrow.Error } {
+    let arrays: Vec<arrow.Array> = []
+    for f in schema.fields { arrays.push(arrow.Array.new_empty(f.data_type)?) }
+    Columns { schema: move schema, arrays: move arrays, rows: 0 }
 }

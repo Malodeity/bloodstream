@@ -56,6 +56,73 @@ priv fn fill_file(
     w.rows
 }
 
+/// Write a batch to a file. The same as saving what [[write_parquet]], [[write_csv]] or [[write_json]]
+/// gives, but the file's bytes are never all in memory.
+///
+/// The file only appears at `path` once it's complete, and replaces one that's already there.
+pub fn write_to(
+    b: arrow.RecordBatch, path: str, format: Format,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 420)?
+    try { fill_from(staged, b, format)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        }
+    }
+    std.sys.AtomicFile.commit_with(move staged, .None)?
+}
+
+priv fn fill_from(
+    staged: std.sys.AtomicFile, b: arrow.RecordBatch, format: Format,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(std.sys.AtomicFile.temp_path(staged), .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let n = b.num_rows()
+    match format {
+        .Parquet(o) => {
+            let p = start_parquet(b.schema())?
+            let size = std.num.max(o.row_group_rows, 1)
+            let end = std.sync.Atomic.new<u64>(4)
+            let done = std.tasks.par_map_dynamic(numbers((n + size - 1) / size), 1) { g =>
+                let got: Option<Vec<parquet.RowGroup>> = try place_groups(fd, end, p, b, g * size, std.num.min(g * size + size, n), o)
+                got
+            }
+            let g: u64 = 0
+            for d in move done {
+                let some = d ?? place_groups(fd, end, p, b, g * size, std.num.min(g * size + size, n), o)?
+                g += 1
+                p.groups.append_move(move some)
+            }
+            p.rows = n
+            write_whole(fd, 0, "PAR1")?
+            write_whole(fd, end.into_inner(), parquet_footer(p))?
+        }
+        .Csv(delimiter) => {
+            let (first, heads) = csv_heads(b.schema(), delimiter, true)
+            fill_text(fd, b, heads, "\n", .Csv(delimiter), first)?
+        }
+        .Json => { if b.num_columns() > 0 { fill_text(fd, b, json_heads(b.schema().fields), "}\n", .Json, [])? } }
+    }
+}
+
+/// A few pieces for every core at a time.
+priv fn fill_text(
+    fd: std.os.Fd, b: arrow.RecordBatch, heads: [Vec<u8>], tail: [u8], style: Style, first: [u8],
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    write_whole(fd, 0, first)?
+    let at = first.len()
+    let count = (b.num_rows() + TEXT_ROWS - 1) / TEXT_ROWS
+    let step = std.tasks.Tasks.width() * 16
+    check_texts(b.schema())?
+    let k: u64 = 0
+    while k < count {
+        let pieces = text_pieces(b, heads, tail, style, k, std.num.min(k + step, count))
+        if write_pieces(fd, mut at, pieces) is .Some(e) { fail e }
+        k += step
+    }
+}
+
 /// Turn every row group into one of the new file on its own, if the query only picks columns.
 /// That needs no steps, so that no core ever waits.
 priv fn copy_groups(
@@ -102,10 +169,22 @@ priv fn copy_group(
     let read = read_matching(src, group, wanted, true)?
     let b = selected(move read.batch, q)?
     let n = std.num.max(b.num_rows(), 1)
-    let (pieces, groups) = encode_groups(p, b, 0, WriteOptions { row_group_rows: n, ..o })?
-    let bytes = join_text("", pieces)
-    let at = end.fetch_add(bytes.len(), .AcqRel)
-    write_whole(fd, at, bytes)?
+    place_groups(fd, end, p, b, 0, b.num_rows(), WriteOptions { row_group_rows: n, ..o })?
+}
+
+/// Encode rows `first..last` and write them at `end` of the file, wherever that is by then.
+priv fn place_groups(
+    fd: std.os.Fd, end: std.sync.Atomic<u64>, p: ParquetFile, b: arrow.RecordBatch, first: u64, last: u64, o: WriteOptions,
+) -> Vec<parquet.RowGroup> needs { std.sys.Fs, std.tasks.Tasks } fails { arrow.Error, std.sys.IoError } {
+    let (pieces, groups) = encode_groups(p, b, first, last, 0, o)?
+    let size: u64 = 0
+    for x in pieces { size += x.len() }
+    let at = end.fetch_add(size, .AcqRel)
+    let next = at
+    for x in pieces {
+        write_whole(fd, next, x)?
+        next += x.len()
+    }
     for i in 0..groups.len() { for c in 0..groups[i].columns.len() {
         if groups[i].columns[c].meta_data is .Some(m) {
             let moved = m.clone()
@@ -190,7 +269,7 @@ priv fn encode_waiting(mut w: Writer, last: bool) -> Vec<Vec<u8>> needs { std.ta
             let now = if last || n < size { n } else { n / size * size }
             if now < n { rest.push(all.slice(now, n - now)?) }
             if n > 0 {
-                let (pieces, groups) = encode_groups(p, if now < n { all.into_slice(0, now)? } else { move all }, at, o)?
+                let (pieces, groups) = encode_groups(p, all, 0, now, at, o)?
                 for x in pieces { at += x.len() }
                 out.append_move(move pieces)
                 p.groups.append_move(move groups)
@@ -204,11 +283,14 @@ priv fn encode_waiting(mut w: Writer, last: bool) -> Vec<Vec<u8>> needs { std.ta
         .Csv(delimiter) => {
             let (first, heads) = csv_heads(all.schema(), delimiter, true)
             if w.started { first = [] }
-            out.push(if all.num_columns() == 0 { [] } else { rows_text(all, heads, "\n", .Csv(delimiter), first)? })
+            out.push(move first)
+            check_texts(all.schema())?
+            if all.num_columns() > 0 { out.append_move(text_pieces(all, heads, "\n", .Csv(delimiter), 0, (n + TEXT_ROWS - 1) / TEXT_ROWS)) }
             w.rows += n
         }
         .Json => {
-            if all.num_columns() > 0 { out.push(rows_text(all, json_heads(all.schema().fields), "}\n", .Json, [])?) }
+            check_texts(all.schema())?
+            if all.num_columns() > 0 { out.append_move(text_pieces(all, json_heads(all.schema().fields), "}\n", .Json, 0, (n + TEXT_ROWS - 1) / TEXT_ROWS)) }
             w.rows += n
         }
     }

@@ -327,6 +327,62 @@ pub fn read_column(
     crop(move a, 0, keep)?
 }
 
+/// Bytes that a value of column `col` takes in Arrow, if [[read_into]] may be able to read it.
+pub fn plain_width(meta: FileMetaData, col: u64) -> Option<u64> {
+    let c = meta.columns.get_view(col)?
+    let .Leaf(i) = c.shape else { return .None }
+    let leaf = meta.leaves.get_view(i)?
+    let width: u64 = match leaf.phys_type { .Int32 | .Float => 4, .Int64 | .Double => 8, _ => return .None }
+    let known: Option<arrow.DataType> = try arrow_type(leaf)
+    let dt = known?
+    if leaf.max_rep > 0 || leaf.max_def > 1 || dt is .Decimal128 { .. } || dt.primitive_byte_width() != .Some(width) { return .None }
+    .Some(width)
+}
+
+/// [[read_column]] for a column with a [[plain_width]], straight into the zeroed `dst`. Gives a bit for
+/// every row, set if it isn't null, or nothing if none is. `None` if it takes [[read_column]] after all.
+pub fn read_into(file: [u8], meta: FileMetaData, rg: u64, col: u64, mut dst: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let width = plain_width(meta, col) ?? { return .None }
+    let .Leaf(i) = meta.columns[col].shape else { return .None }
+    let group = meta.row_groups.get_view(rg) ?? { fail Error.InvalidPage }
+    let leaf = meta.leaves.get_view(i) ?? { fail Error.InvalidPage }
+    let part = group.columns.get_view(i) ?? { fail Error.InvalidPage }
+    let .Some(cm) = part.meta_data else { return .None }
+    let rows = group.num_rows.to_u64()
+    if part.file_path is .Some(_) || cm.num_values.to_u64() != rows || dst.len() != rows * width || cm.phys_type != leaf.phys_type { return .None }
+    let raw_pt: PhysicalType = if width == 4 { .Int32 } else { .Int64 }
+    let (start, len) = column_chunk_span(cm, file.len())?
+    let chunk = file[start..start + len]
+    let sc = QueryScratch { zstd: std.compress.zstd.DecompressScratch.new() }
+    let scan = ChunkScan {}
+    let valid: Vec<u8> = []
+    let read: u64 = 0
+    while read < rows {
+        let (hdr, b0, b1, _) = next_data_page(mut scan, chunk, cm.codec, raw_pt, width, rows - read, mut sc)?
+        let body = chunk[b0..b1]
+        let pp = prepare_data_page(hdr, body, cm.codec, leaf, mut sc)?
+        if pp.encoding is .ByteStreamSplit || pp.num_values != pp.entries { return .None }
+        if pp.num_values == 0 { continue }
+        if !pp.all_valid || valid.len() > 0 {
+            if valid.len() == 0 && read > 0 {
+                append_validity(PreparedPage { entries: read, num_values: read, non_null: read, all_valid: true, ..pp }, [], 0, mut valid)
+            }
+            append_validity(pp, sc.def_bits, read, mut valid)
+        }
+        let pay = page_payload(pp, body, sc.page_buf.view_of())
+        let (at, end) = (read * width, (read + pp.num_values) * width)
+        if pp.all_valid && pp.encoding == .Plain {
+            if pp.num_values > pay.len() / width { fail Error.Truncated }
+            let _ = std.slice.copy_bytes(mut dst[at..end], pay[0..pp.num_values * width])
+        } else if pp.non_null > 0 {
+            decode_fixed_page(pp, pay, width, scan.dict_len, sc.def_bits, sc.dict_i32, sc.dict_i64, mut sc.codes, mut sc.delta_vals, mut dst[at..end])?
+        }
+        read += pp.num_values
+    }
+    if valid.len() > 0 { valid.truncate((rows + 7) / 8) }
+    .Some(move valid)
+}
+
 /// The rows from the first of `keep` to the last, out of an array that starts at row `from`.
 priv fn crop(move a: arrow.Array, from: u64, keep: [(u64, u64)]) -> arrow.Array fails { Error, arrow.Error } {
     if keep.len() == 0 { return a }

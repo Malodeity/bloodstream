@@ -261,11 +261,11 @@ for _ in range(j['runs']):
 """
 
 
-def run(cmd):
+def run(cmd, **env):
     """Best time in ms and peak memory in MB."""
     mac = sys.platform == "darwin"
     with subprocess.Popen(["/usr/bin/time", "-l", *cmd] if mac else cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, env={**os.environ, "BLOOD_THREADS": THREADS}) as p:
+                          text=True, env={**os.environ, "BLOOD_THREADS": THREADS, **env}) as p:
         text, err = p.stdout.read(), p.stderr.read()
         _, status, usage = os.wait4(p.pid, 0)
         p.returncode = os.waitstatus_to_exitcode(status)
@@ -284,7 +284,13 @@ def measure(driver, job, rounds):
         ours.append(run([driver, *(str(job.runs) if a == "N" else a for a in job.args)]))
         theirs.append(run([sys.executable, "-c", DUCK, duck]))
     a, b = ([min(x[i] for x in r) for i in (0, 1)] for r in (ours, theirs))
-    return dict(ms=round(a[0], 1), mb=round(a[1]), duck_ms=round(b[0], 1), duck_mb=round(b[1]))
+    out = dict(ms=round(a[0], 1), mb=round(a[1]), duck_ms=round(b[0], 1), duck_mb=round(b[1]))
+    if sys.platform == "darwin":
+        # The Mac's malloc holds on to big blocks that were freed, and counts them. This turns that off, which
+        # is slower but shows what a job really needs.
+        for name, cmd in ("", [driver, *(str(job.runs) if a == "N" else a for a in job.args)]), ("duck_", [sys.executable, "-c", DUCK, duck]):
+            out[name + "need"] = round(run(cmd, MallocLargeCache="0")[1])
+    return out
 
 
 def complaint(r, before):
@@ -314,7 +320,7 @@ def main():
     driver = build.driver()
     saved = json.load(open(SAVED)) if os.path.exists(SAVED) else {}
     results, bad = {}, []
-    print(f"{'':42}{'time, ms':>18}{'':11}{'peak memory, MB':>17}\n{'':42}{'ours':>9}{'DuckDB':>9}{'':11}{'ours':>8}{'DuckDB':>9}")
+    print(f"{'':42}{'time, ms':>18}{'':11}{'peak memory, MB':>17}{'without freed blocks':>22}\n{'':42}{'ours':>9}{'DuckDB':>9}{'':11}{'ours':>8}{'DuckDB':>9}{'ours':>13}{'DuckDB':>9}")
     for j in todo:
         try:
             r = measure(driver, j, o.rounds)
@@ -328,12 +334,13 @@ def main():
             bad.append(f"{j.name}: {note}")
         if r:
             results[j.name] = r
-            print(f"{j.group:6} {j.name:35}{r['ms']:9.1f}{r['duck_ms']:9.1f}{r['duck_ms'] / r['ms']:8.2f}x  {r['mb']:8}{r['duck_mb']:9}  {note or known(r)}", flush=True)
+            print(f"{j.group:6} {j.name:35}{r['ms']:9.1f}{r['duck_ms']:9.1f}{r['duck_ms'] / r['ms']:8.2f}x  {r['mb']:8}{r['duck_mb']:9}{r.get('need', r['mb']):13}{r.get('duck_need', r['duck_mb']):9}  {note or known(r)}", flush=True)
         else:
             print(f"{j.group:6} {j.name:35} {note}", flush=True)
     ahead = sum(r["ms"] <= r["duck_ms"] for r in results.values())
     lean = sum(r["mb"] <= r["duck_mb"] for r in results.values())
-    print(f"\nfaster than DuckDB in {ahead} of {len(todo)} jobs, less memory in {lean}")
+    need = sum(r.get("need", r["mb"]) <= r.get("duck_need", r["duck_mb"]) for r in results.values())
+    print(f"\nfaster than DuckDB in {ahead} of {len(todo)} jobs, less memory in {lean}, or {need} without freed blocks")
     if o.save:
         with open(SAVED, "w") as f:
             json.dump({**saved, **results}, f, indent=1, sort_keys=True)

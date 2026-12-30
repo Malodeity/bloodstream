@@ -9,8 +9,9 @@ pub struct StreamOptions {
     /// A row group is always read whole, so files with huge ones can need more.
     pub memory: u64 = 0,
     /// Where to put temporary files. They can take as much space as the uncompressed columns that a
-    /// query uses. Pick a real disk: on some Linux systems `/tmp` is memory.
-    pub temp_dir: str = "/var/tmp",
+    /// query uses. Pick a real disk: on some Linux systems `/tmp` is memory. Empty means `/var/tmp`, or
+    /// `C:\Windows\Temp` on Windows.
+    pub temp_dir: str = "",
     /// Files to join on after `Query.filter`, before `Query.joins`. They may be bigger than memory too.
     pub joins: Vec<WithFile> = [],
 }
@@ -69,7 +70,7 @@ pub fn query_each(
     }
 
     let (pid, nonce) = std.sys.Fs.temp_seed("bloodstream")
-    let dir = "${options.temp_dir}/bloodstream-${pid}-${nonce}"
+    let dir = "${temp_base(options.temp_dir)}/bloodstream-${pid}-${nonce}"
     std.sys.Fs.create_dir_mode(dir, 448)?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
 
@@ -113,16 +114,17 @@ pub fn query_each(
             let out = read_and_deal(mut raw, false, source, next_groups(mut scan, share * 4), wanted, q, pieces, used, keys, st.total_parts, [])?
             st.raw = .Some(move raw)
             out
-        } else { read_shares(source, next_groups(mut scan, room), wanted, q, pieces)? }
+        } else { read_shares(source, next_groups(mut scan, room), wanted, q, pieces, false)? }
         let batches: Vec<arrow.RecordBatch> = []
         let got: u64 = 0
-        for s in shares { got += match s { .Summed(x) => summary_size(x, st.plans), .Rows(b) => weigh(b) } }
+        for s in shares { got += match s { .Summed(x) => summary_size(x, st.plans), .Rows(b) => weigh(b), .Loose(_) => 0 } }
         // Only what comes out piles up, so go on with more at a time if that's little.
         room = if got < share / 8 { share * 4 } else { share }
         for s in move shares {
             match s {
                 .Summed(x) => add_summary(mut st, move x)?,
                 .Rows(b) => batches.push(move b),
+                .Loose(c) => batches.push(whole(move c)?),
             }
         }
         if batches.len() == 0 { continue }
@@ -133,6 +135,12 @@ pub fn query_each(
     for i in 0..sides.len() { finish_join(mut st, q, options.joins, i, each)? }
     if grouped { finish_totals(mut st, q, joined, each)? }
     finish_rows(mut st, q, if grouped { group_by(joined, q.group, q.aggs)? } else { move joined }, each)?
+}
+
+priv fn temp_base(dir: str) -> str {
+    if dir.len() > 0 { return dir.clone() }
+    // ponytail: the user's own folder is in %TEMP%, but reading that would take a capability from every caller.
+    if std.os.target() is .Windows { "C:\\Windows\\Temp" } else { "/var/tmp" }
 }
 
 /// Bytes that a step works on for every core.
@@ -328,7 +336,7 @@ priv fn load_side(
             out.right = .Some(move right)
             break
         }
-        let shares = read_shares(source, next_groups(mut scan, share), wanted, Query {}, .None)?
+        let shares = read_shares(source, next_groups(mut scan, share), wanted, Query {}, .None, false)?
         for b in move shares {
             if b is .Rows(x) {
                 held += weigh(x)
@@ -426,6 +434,7 @@ priv fn add_rows(
         match d ?? finish_batch(st, q, joins, at, batches[k], grouped)? {
             .Summed(x) => add_summary(mut st, move x)?,
             .Rows(b) => add_joined(mut st, q, move b, each)?,
+            .Loose(c) => add_joined(mut st, q, whole(move c)?, each)?,
         }
         k += 1
     }

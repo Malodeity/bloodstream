@@ -382,12 +382,25 @@ test "query_each gives the same answers when it has to spill" {
 
 test "query_to writes a file that reads back the same" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let path = "/tmp/bloodstream-test-query-to.parquet"
+        let path = "${temp_base("")}/bloodstream-test-query-to.parquet"
         defer { let _ = try std.sys.Fs.remove(path) }
         let q = Query { sort: [SortKey { column: "k" }, SortKey { column: "id" }] }
         let rows = query_to(many_rows()?, q, StreamOptions { memory: 60_000 }, path, .Parquet(WriteOptions {}))?
         assert rows == 30_000
         assert write_json(concat(read_parquet(std.sys.Fs.read(path)?, [])?)?)? == write_json(query(many_rows()?, q)?)?
+    }
+}
+
+test "read_table and write_to give the same rows as the pieces do" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let file = many_rows()?
+        let all = read_table(file, [])?
+        let text = write_json(concat(read_parquet(file, [])?)?)?
+        assert write_json(all)? == text
+        let path = "${temp_base("")}/bloodstream-test-write-to.parquet"
+        defer { let _ = try std.sys.Fs.remove(path) }
+        write_to(all, path, .Parquet(WriteOptions {}))?
+        assert write_json(read_table(std.sys.Fs.read(path)?, [])?)? == text
     }
 }
 

@@ -114,8 +114,9 @@ priv fn read_and_deal_one(
     used: [u64], key_at: [u64], parts: u64, sieve: [std.sync.Atomic<u64>],
 ) -> (Option<Share>, Vec<Block>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
     let blocks: Vec<Block> = []
-    match read_share(src, group, wanted, q, plan)? {
+    match read_share(src, group, wanted, q, plan, false)? {
         .Summed(x) => (.Some(.Summed(move x)), move blocks),
+        .Loose(c) => (.Some(.Loose(move c)), move blocks),
         .Rows(b) => {
             let thin = if used == numbers(b.num_columns()) { move b } else { b.project(used)? }
             if mark { mark_keys([thin.slice(0, thin.num_rows())?], key_at, sieve) }

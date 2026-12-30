@@ -311,7 +311,7 @@ priv fn columns_needed(key_at: [u64], plans: [Plan]) -> Vec<u64> {
 priv fn merge_summaries(
     move parts: Vec<Summary>, key_at: [u64], aggs: [Agg], plans: [Plan], outputs: [Output],
 ) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
-    let (b, g) = total_summaries(fold_in_pieces(move parts, key_at, plans)?, key_at, plans)?
+    let (b, g) = total_summaries(fold_in_pieces(move parts, key_at, plans, FOLD)?, key_at, plans)?
     finish_groups(b, key_at, aggs, plans, outputs, g)?
 }
 
@@ -319,19 +319,19 @@ priv fn merge_summaries(
 priv const FOLD: u64 = 8
 
 /// Merge neighbours on all cores first, if there are many summaries of a fair size.
-priv fn fold_in_pieces(move parts: Vec<Summary>, key_at: [u64], plans: [Plan]) -> Vec<Summary> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+priv fn fold_in_pieces(move parts: Vec<Summary>, key_at: [u64], plans: [Plan], size: u64) -> Vec<Summary> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     let groups: u64 = 0
     for p in parts { groups += p.groups }
-    if parts.len() < FOLD * 2 || groups < parts.len() * 500 { return parts }
-    let done = std.tasks.par_map_dynamic(numbers((parts.len() + FOLD - 1) / FOLD), 1) { k =>
-        let s: Option<Summary> = try fold_some(parts[k * FOLD..std.num.min(k * FOLD + FOLD, parts.len())], key_at, plans)
+    if parts.len() < size * 2 || size == FOLD && groups < parts.len() * 500 { return parts }
+    let done = std.tasks.par_map_dynamic(numbers((parts.len() + size - 1) / size), 1) { k =>
+        let s: Option<Summary> = try fold_some(parts[k * size..std.num.min(k * size + size, parts.len())], key_at, plans)
         s
     }
     let out: Vec<Summary> = []
     // A task can't pass on several kinds of error, so a failed one runs again here to raise its own.
     for s in move done {
-        let from = out.len() * FOLD
-        out.push(s ?? fold_some(parts[from..std.num.min(from + FOLD, parts.len())], key_at, plans)?)
+        let from = out.len() * size
+        out.push(s ?? fold_some(parts[from..std.num.min(from + size, parts.len())], key_at, plans)?)
     }
     out
 }

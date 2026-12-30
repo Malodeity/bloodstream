@@ -677,18 +677,23 @@ priv fn with_nulls(t: Texts, ok: [bool]) -> Texts {
 
 /// Every row of `b` as text, each made of the columns after their `heads`, then a newline.
 priv fn rows_text(b: arrow.RecordBatch, heads: [Vec<u8>], tail: [u8], style: Style, first: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
-    for f in b.schema().fields { check_text(f.data_type, f.name)? }
-    let n = b.num_rows()
-    let pieces = std.tasks.par_map_dynamic(numbers((n + TEXT_ROWS - 1) / TEXT_ROWS), 1) { k =>
-        let from = k * TEXT_ROWS
-        let to = std.num.min(from + TEXT_ROWS, n)
+    check_texts(b.schema())?
+    join_text(first, text_pieces(b, heads, tail, style, 0, (b.num_rows() + TEXT_ROWS - 1) / TEXT_ROWS))
+}
+
+priv fn check_texts(s: arrow.Schema) fails { Error } { for f in s.fields { check_text(f.data_type, f.name)? } }
+
+/// Pieces `first..last` of the text, each of [[TEXT_ROWS]] rows.
+priv fn text_pieces(b: arrow.RecordBatch, heads: [Vec<u8>], tail: [u8], style: Style, first: u64, last: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(numbers(last - first), 1) { k =>
+        let from = (first + k) * TEXT_ROWS
+        let to = std.num.min(from + TEXT_ROWS, b.num_rows())
         let parts: Vec<Texts> = []
         for c in 0..b.num_columns() { parts.push(column_text(b.column(c), from, to, style)) }
         let Texts { buf, .. } = weave(parts, heads, tail, to - from)
         buf.truncate(buf.len() - 16)
         buf
     }
-    join_text(first, pieces)
 }
 
 /// `first`, then the pieces, end to end.

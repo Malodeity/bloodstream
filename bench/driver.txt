@@ -8,6 +8,13 @@ fn load(path: str, cols: [str]) -> Vec<arrow.RecordBatch> needs { std.sys.Fs, st
     bloodstream.read_parquet(file.view_of(), cols)?
 }
 
+fn table(path: str) -> arrow.RecordBatch needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, bloodstream.Error, bloodstream.parquet.Error, arrow.Error } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { let _ = try std.ReadMap.close(move file) }
+    bloodstream.read_table(file.view_of(), [])?
+}
+
 fn save(path: str, b: arrow.RecordBatch) needs { std.sys.Fs } fails { std.sys.IoError, arrow.Error } {
     let bytes = arrow.write_file_with(b.schema().to_owned(), [b.slice(0, b.num_rows())?], arrow.IpcWriteOptions {})?
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes))?
@@ -16,16 +23,14 @@ fn save(path: str, b: arrow.RecordBatch) needs { std.sys.Fs } fails { std.sys.Io
 fn run(a: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, bloodstream.Error, bloodstream.parquet.Error, arrow.Error } {
     if a[0] == "write" || a[0] == "writet" {
-        let all = bloodstream.concat(load(a[1], [])?)?
+        let all = table(a[1])?
         let codec: bloodstream.Codec = if a[3] == "snappy" { .Snappy } else if a[3] == "zstd" { .Zstd } else { .Uncompressed }
         let opts = bloodstream.WriteOptions { codec, row_group_rows: std.num.parse_u64_radix(a[4], 10) catch { _ => 122_880 } }
         let times: u64 = if a[0] == "writet" { 5 } else { 1 }
         for _ in 0..times {
             let t = std.sys.Clock.now()
-            let out = bloodstream.write_parquet(all, opts)?
-            let mid = std.sys.Clock.now()
-            std.sys.Fs.write_atomic(a[2], out)?
-            std.sys.Stdio.write_out("${(std.sys.Clock.now() - t) / 1000}:${(mid - t) / 1000} ")?
+            bloodstream.write_to(all, a[2], .Parquet(opts))?
+            std.sys.Stdio.write_out("${(std.sys.Clock.now() - t) / 1000} ")?
         }
         return
     }
@@ -50,12 +55,12 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tas
         return
     }
     if a[0] == "csvw" || a[0] == "csvwt" {
-        let all = bloodstream.concat(load(a[1], [])?)?
+        let all = table(a[1])?
         let d: [u8] = a[3]
         let times: u64 = if a[0] == "csvwt" { 5 } else { 1 }
         for _ in 0..times {
             let t = std.sys.Clock.now()
-            std.sys.Fs.write_atomic(a[2], bloodstream.write_csv(all, d[0])?)?
+            bloodstream.write_to(all, a[2], .Csv(d[0]))?
             std.sys.Stdio.write_out("${(std.sys.Clock.now() - t) / 1000} ")?
         }
         return
@@ -73,11 +78,11 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tas
         return
     }
     if a[0] == "jsonw" || a[0] == "jsonwt" {
-        let all = bloodstream.concat(load(a[1], [])?)?
+        let all = table(a[1])?
         let times: u64 = if a[0] == "jsonwt" { 5 } else { 1 }
         for _ in 0..times {
             let t = std.sys.Clock.now()
-            std.sys.Fs.write_atomic(a[2], bloodstream.write_json(all)?)?
+            bloodstream.write_to(all, a[2], .Json)?
             std.sys.Stdio.write_out("${(std.sys.Clock.now() - t) / 1000} ")?
         }
         return
@@ -86,7 +91,7 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tas
         return save(a[2], run_query(a[1], build_query(a[3..a.len()])?)?)?
     }
     if a[0] == "queryb" {
-        let all = bloodstream.concat(load(a[1], [])?)?
+        let all = table(a[1])?
         return save(a[2], bloodstream.query_batch(all, build_query(a[3..a.len()])?)?)?
     }
     if a[0] == "stream" || a[0] == "streamn" || a[0] == "streamt" {
@@ -160,8 +165,8 @@ fn run(a: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tas
             }
             return
         }
-        let b = bloodstream.concat(load(rest[1], [])?)?
-        let r = if rest[0] == "inner" { bloodstream.concat(load(rest[3], [])?)? } else { b.slice(0, 0)? }
+        let b = table(rest[1])?
+        let r = if rest[0] == "inner" { table(rest[3])? } else { b.slice(0, 0)? }
         for _ in 0..n {
             let t = std.sys.Clock.now()
             let _out = apply(b, r, rest)?
@@ -276,7 +281,7 @@ fn build_query(a: [str]) -> bloodstream.Query needs { std.sys.Fs, std.tasks.Task
             }
             at += 1
         } else if k == "join" {
-            let b = bloodstream.concat(load(a[at], [])?)?
+            let b = table(a[at])?
             q.joins.push(bloodstream.With { batch: move b, left_on: keys_of(a[at + 1]), right_on: keys_of(a[at + 2]), kind: if a[at + 3] == "left" { .Left } else { .Inner } })
             at += 4
         }

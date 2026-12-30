@@ -75,24 +75,47 @@ pub fn query(file: [u8], q: Query) -> arrow.RecordBatch needs { std.tasks.Tasks 
             if k < rows / groups.len() { return after_group(top_rows(source, groups, wanted, q, k)?, Query { select: q.select.clone() })? }
         }
     }
+    if source.check is .None && q.limit is .None && groups.len() > 1 {
+        if plan is .None { return after_filter(read_all(file, source.meta, source.schema.project(wanted)?, groups, wanted)?, q)? }
+        // Keys that hardly repeat are better grouped all at once. The first row group tells.
+        let varied = q.joins.len() == 0 && (!grouped || groups.len() >= 8 && read_share(source, groups[0], wanted, q, plan, true)? is .Loose(_))
+        if varied { return after_joins(read_all(file, source.meta, source.schema.project(wanted)?, groups, wanted)?, q)? }
+    }
     let batches: Vec<arrow.RecordBatch> = []
+    let loose: Vec<Columns> = []
     let sums: Vec<Summary> = []
-    let shares = read_shares(source, groups, wanted, q, plan)?
-    let any_summed = for s in shares { if s is .Summed(_) { break true } } else { false }
-    for s in move shares {
-        match s {
-            .Summed(x) => sums.push(x),
-            .Rows(b) => {
-                if any_summed { if plan is .Some(p) { if summarize(b, [], p.key_at, p.plans, true)? is .Some(x) { sums.push(x) } } }
-                else { batches.push(b) }
+    let read: u64 = 0
+    while read < groups.len() {
+        let to = std.num.min(read + ROUND, groups.len())
+        for s in move read_shares(source, groups[read..to], wanted, q, plan, true)? {
+            match s {
+                .Summed(x) => sums.push(x),
+                .Rows(b) => batches.push(b),
+                .Loose(c) => {
+                    if sums.len() > 0 { if plan is .Some(p) { if summarize(whole(move c)?, [], p.key_at, p.plans, true)? is .Some(x) { sums.push(x) } } }
+                    else { loose.push(c) }
+                }
             }
         }
+        if sums.len() > 0 && loose.len() > 0 {
+            if plan is .Some(p) { if summarize(gather_up(std.mem.take(mut loose))?, [], p.key_at, p.plans, true)? is .Some(x) {
+                let all: Vec<Summary> = [x]
+                all.append_move(move sums)
+                sums = move all
+            } }
+        }
+        if plan is .Some(p) { if to < groups.len() && sums.len() > 0 { sums = fold_in_pieces(move sums, p.key_at, p.plans, ROUND / 16)? } }
+        read = to
     }
-    if plan is .Some(p) { if any_summed { return after_group(merge_summaries(move sums, p.key_at, q.aggs, p.plans, p.outputs)?, q)? } }
-    let b = if batches.len() == 1 { batches.pop() ?? { fail parquet.Error.InvalidPage } } else { concat(batches)? }
+    if plan is .Some(p) { if sums.len() > 0 { return after_group(merge_summaries(move sums, p.key_at, q.aggs, p.plans, p.outputs)?, q)? } }
+    let b = if loose.len() > 0 { gather_up(move loose)? } else { concat(batches)? }
     if q.joins.len() > 0 && plan is .None { return after_filter(b, q)? }
     after_joins(move b, q)?
 }
+
+/// Row groups to read before folding what they gave together, so that a file with very many tiny ones
+/// doesn't leave as many summaries.
+priv const ROUND: u64 = 1024
 
 /// A Parquet file and what a query wants from it.
 priv struct Source {
@@ -121,6 +144,8 @@ priv struct PiecePlan {
 priv enum Share {
     /// Rows that still need grouping, sorting and so on.
     Rows(arrow.RecordBatch),
+    /// The same as columns, for [[gather_up]].
+    Loose(Columns),
     Summed(Summary),
 }
 
@@ -135,6 +160,10 @@ priv fn plan_pieces(empty: arrow.RecordBatch, q: Query) -> PiecePlan needs { std
     for j in q.joins[1..q.joins.len()] { b = join(b, j.batch, j.left_on, j.right_on, j.kind)? }
     if out.grouped { plan_groups(b, q, mut out)? }
     for a in q.aggs { out.keep.push(a.column.clone()) }
+    if !out.grouped {
+        for s in q.select { out.keep.push(s.clone()) }
+        for s in q.sort { out.keep.push(s.column.clone()) }
+    }
     for j in q.joins { for name in j.left_on { out.keep.push(name.clone()) } }
     for j in q.joins {
         let cols: Vec<arrow.Array> = []
@@ -258,46 +287,58 @@ priv fn read_rows(src: Source, group: u64, at: [u64], rows: [u64]) -> arrow.Reco
     with_columns(src.schema.project(at)?, move cols, rows.len())?
 }
 
+/// With `loose`, gives rows as [[Share.Loose]] unless there's a limit on them.
 priv fn read_shares(
-    src: Source, groups: [u64], wanted: [u64], q: Query, plan: Option<PiecePlan>,
+    src: Source, groups: [u64], wanted: [u64], q: Query, plan: Option<PiecePlan>, loose: bool,
 ) -> Vec<Share> needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let done = std.tasks.par_map_dynamic(groups, 1) { g =>
-        let s: Option<Share> = try read_share(src, g, wanted, q, plan)
+        let s: Option<Share> = try read_share(src, g, wanted, q, plan, loose)
         s
     }
     let out: Vec<Share> = []
     // A task can't pass on several kinds of error, so a failed group runs again here to raise its own.
-    for s in move done { out.push(s ?? read_share(src, groups[out.len()], wanted, q, plan)?) }
+    for s in move done { out.push(s ?? read_share(src, groups[out.len()], wanted, q, plan, loose)?) }
     out
 }
 
 /// Read one row group and take it as far as it can go without the others.
 priv fn read_share(
-    src: Source, group: u64, wanted: [u64], q: Query, plan: Option<PiecePlan>,
+    src: Source, group: u64, wanted: [u64], q: Query, plan: Option<PiecePlan>, loose: bool,
 ) -> Share needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
-    let .Some(p) = plan else { return .Rows(read_matching(src, group, wanted, true)?.batch) }
-    if q.joins.len() == 0 && !p.grouped {
-        let b = read_matching(src, group, wanted, true)?.batch
-        let .Some(k) = q.limit else { return .Rows(b) }
-        if k >= b.num_rows() || q.having is .Some(_) { return .Rows(b) }
-        return .Rows(if q.sort.len() == 0 { b.into_slice(0, k)? } else { gather_batch(b, first_rows(b, q.sort, k)?)? })
+    let bare = plan is .None || q.joins.len() == 0 && q.group.len() == 0 && q.aggs.len() == 0
+    if bare {
+        let found = read_found(src, group, wanted, true)?.columns
+        if plan is .Some(_) && q.limit is .Some(_) { return .Rows(first_part(whole(move found)?, q)?) }
+        return if loose { .Loose(found) } else { .Rows(whole(move found)?) }
     }
+    let .Some(p) = plan else { fail Error.KeyMismatch }
     let m = read_matching(src, group, wanted, false)?
     for i in 0..q.joins.len() {
         let j: With = q.joins[i]
-        let keep: Option<Vec<str>> = if p.grouped { .Some(p.keep.clone()) } else { .None }
+        let keep: Option<Vec<str>> = if p.grouped || q.select.len() > 0 && q.having is .None { .Some(p.keep.clone()) } else { .None }
         m.batch = join_for(m.batch, p.rights[i], j.left_on, j.right_on, j.kind, keep)?
         for c in 0..p.rights[i].num_columns() {
             if !j.right_on.contains(p.rights[i].schema().fields[c].name) { m.names.push(p.right_names[i][c].clone()) }
         }
     }
     if p.grouped { if summarize(m.batch, m.names, p.key_at, p.plans, false)? is .Some(s) { return .Summed(s) } }
-    let cols: Vec<arrow.Array> = []
+    else if q.limit is .Some(k) {
+        if k < m.batch.num_rows() && q.having is .None && for x in m.names { if x is .Some(_) { break false } } else { true } { return .Rows(first_part(move m.batch, q)?) }
+    }
+    let arrays: Vec<arrow.Array> = []
     let n = m.batch.num_rows()
     for i in 0..m.batch.num_columns() {
-        cols.push(if m.names[i] is .Some(_) { gather_named(m.batch.column(i), m.names, i, numbers(n))? } else { m.batch.column(i).slice(0, n)? })
+        arrays.push(if m.names[i] is .Some(_) { gather_named(m.batch.column(i), m.names, i, numbers(n))? } else { m.batch.column(i).slice(0, n)? })
     }
-    .Rows(with_columns(m.batch.schema(), move cols, n)?)
+    let out = Columns { schema: m.batch.schema().to_owned(), arrays: move arrays, rows: n }
+    if loose && (p.grouped || q.limit is .None) { .Loose(out) } else { .Rows(whole(move out)?) }
+}
+
+/// The rows that can still make the query's limit.
+priv fn first_part(move b: arrow.RecordBatch, q: Query) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let .Some(k) = q.limit else { return b }
+    if k >= b.num_rows() || q.having is .Some(_) { return b }
+    if q.sort.len() == 0 { b.into_slice(0, k)? } else { gather_batch(b, first_rows(b, q.sort, k)?)? }
 }
 
 /// The file's columns that a query needs beyond its filter. They're in the order of `select` if those
@@ -348,15 +389,29 @@ priv struct Matched {
     priv rows: Vec<u64> = [],
 }
 
+/// [[Matched]] before its columns go into a batch.
+priv struct Found {
+    priv columns: Columns,
+    priv names: Vec<Option<arrow.Array>>,
+    priv rows: Vec<u64> = [],
+}
+
 /// The matching rows of one row group. With `finished`, no column is left as codes.
 priv fn read_matching(
     src: Source, group: u64, wanted: [u64], finished: bool,
 ) -> Matched needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+    let Found { columns, names, rows } = read_found(src, group, wanted, finished)?
+    Matched { batch: whole(move columns)?, names: move names, rows: move rows }
+}
+
+priv fn read_found(
+    src: Source, group: u64, wanted: [u64], finished: bool,
+) -> Found needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let n = (src.meta.row_groups.get_view(group) ?? { fail parquet.Error.InvalidPage }).num_rows.to_u64()
     let fields = src.schema.project(wanted)?
     let .Some(t) = src.check else {
         let got = read_columns(src, group, wanted, !finished, [])?
-        return Matched { batch: with_columns(fields, move got.arrays, n)?, names: move got.names }
+        return Found { columns: Columns { schema: move fields, arrays: move got.arrays, rows: n }, names: move got.names }
     }
     let used: Vec<u64> = []
     test_columns(t, mut used)
@@ -415,13 +470,13 @@ priv fn read_matching(
             names.push(all_names[i].clone())
         }
     }
-    Matched { batch: with_columns(fields, move cols, rows.len())?, names: move names, rows: if rows.len() == n { [] } else { move there } }
+    Found { columns: Columns { schema: move fields, arrays: move cols, rows: rows.len() }, names: move names, rows: if rows.len() == n { [] } else { move there } }
 }
 
-priv fn no_match(move fields: arrow.Schema) -> Matched fails { arrow.Error } {
+priv fn no_match(move fields: arrow.Schema) -> Found fails { arrow.Error } {
     let none: Vec<Option<arrow.Array>> = []
     for _ in 0..fields.num_fields() { none.push(.None) }
-    Matched { batch: arrow.RecordBatch.new_empty(move fields)?, names: move none }
+    Found { columns: no_rows(move fields)?, names: move none }
 }
 
 priv fn test_columns(t: Test, mut out: Vec<u64>) {
