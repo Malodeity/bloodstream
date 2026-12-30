@@ -8,11 +8,12 @@ pub const MAX_THRIFT_DEPTH: u64 = 32
 /// Maximum footer length accepted (128 MiB).
 pub const MAX_FOOTER_BYTES: u64 = 134217728
 
-/// Maximum uncompressed or compressed page size accepted (64 MiB).
-pub const MAX_PAGE_BYTES: u64 = 67108864
+/// Maximum uncompressed or compressed page size accepted: all that the format has room for. DuckDB
+/// writes pages of up to 100 MB.
+pub const MAX_PAGE_BYTES: u64 = 2_147_483_647
 
-/// Maximum number of rows allowed in a single row group (64M; caps selection bitset at 8 MiB).
-pub const MAX_RG_ROWS: u64 = 67108864
+/// Maximum number of rows allowed in a single row group.
+pub const MAX_RG_ROWS: u64 = 2_147_483_647
 
 /// Maximum number of values allowed in a single data or dictionary page (16M).
 pub const MAX_PAGE_VALUES: u64 = 16777216

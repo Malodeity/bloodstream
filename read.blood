@@ -144,6 +144,8 @@ priv fn read_placed(
     file: [u8], meta: parquet.FileMetaData, groups: [u64], col: u64, size: u64, rows: u64,
 ) -> Option<arrow.Array> needs { std.tasks.Tasks } {
     let width = parquet.plain_width(meta, col)?
+    // A broken file can claim any number of rows, and this is the one place that would take its word for it.
+    if rows / 1024 > file.len() { return .None }
     let data: Vec<u8> = Vec.filled(rows * width, 0)
     let masks = std.sync.Mutex.new<Vec<(u64, Vec<u8>)>>([])
     let failed = std.sync.Atomic.new<u64>(0)

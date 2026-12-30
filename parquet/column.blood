@@ -27,6 +27,8 @@ pub fn read_metadata(file: [u8]) -> FileMetaData fails { Error } {
     let footer_len = parse_footer_len(file[file_len - 8..file_len], file_len)?
     let start = file_len - 8 - footer_len
     let meta = parse_file_metadata(file[start..start + footer_len])?
+    // More than any reader can take, and enough to make sums of them overflow.
+    for g in meta.row_groups { if g.num_rows.to_u64() > MAX_RG_ROWS { fail .SizeLimit } }
     if for l in meta.leaves { if l.logical is .Timestamp { utc: true, .. } { break true } } else { false } { name_zones(mut meta) }
     meta
 }
