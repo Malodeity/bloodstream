@@ -171,8 +171,40 @@ priv fn read_valid(v: arrow.NullView, rows: [u64], base: u64, n: u64) -> Vec<boo
     } else if bitmap {
         let bits = v.raw_bytes()
         let at = v.bit_offset() + base
-        for i in 0..n { dst[i] = (bits[(at + i) / 8] >> ((at + i) % 8).to_u8()) & 1 == 1 }
+        let whole = if at % 8 == 0 { n / 8 } else { 0 }
+        for k in 0..whole {
+            let b = bits[at / 8 + k]
+            for j in 0..8 { dst[k * 8 + j] = (b >> j.to_u8()) & 1 == 1 }
+        }
+        for i in whole * 8..n { dst[i] = (bits[(at + i) / 8] >> ((at + i) % 8).to_u8()) & 1 == 1 }
     }
+    out
+}
+
+/// Which of the `n` rows that [[valid_rows]] checks are valid, for when few are.
+priv fn filled_rows(a: arrow.Array, rows: [u64], base: u64, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if rows.len() == 0 && a is .Primitive(x) {
+        let v = x.nulls_view()
+        let at = v.bit_offset() + base
+        if v.has_bitmap() && at % 8 == 0 {
+            let bits = v.raw_bytes()
+            for w in 0..(n + 63) / 64 {
+                let size = std.num.min(n - w * 64, 64)
+                let word: u64 = 0
+                if at / 8 + w * 8 + 8 <= bits.len() { word = std.bytes.load_u64_le(bits, at / 8 + w * 8) }
+                else { for j in 0..(size + 7) / 8 { word |= bits[at / 8 + w * 8 + j].to_u64() << (j * 8) } }
+                if size < 64 { word &= (1u64 << size) - 1 }
+                while word != 0 {
+                    out.push(w * 64 + word.trailing_zeros())
+                    word &= word - 1
+                }
+            }
+            return out
+        }
+    }
+    let ok = valid_rows(a, rows, base, n)
+    for i in 0..n { if ok[i] { out.push(i) } }
     out
 }
 

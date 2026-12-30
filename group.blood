@@ -495,11 +495,21 @@ priv fn total_up(b: arrow.RecordBatch, plans: [Plan], ids: [u32], rows: [u64], b
             continue
         }
         if loaded != .Some(p.column) {
-            values = Values { ids: spare_nulls(col, ids, rows, base, groups), ords: [], bits: [], wide: [] }
+            values = Values { ids: [], ords: [], bits: [], wide: [] }
+            if col.null_count() * 2 > col.len() {
+                // Mostly nulls, so only visit the rest.
+                values.sparse = true
+                values.rows = filled_rows(col, rows, base, ids.len())
+                values.ids = values.rows.map { i => ids[i] }
+                for i in 0..values.rows.len() { values.rows[i] = if rows.len() > 0 { rows[values.rows[i]] } else { base + values.rows[i] } }
+            } else { values.ids = spare_nulls(col, ids, rows, base, groups) }
             loaded = .Some(p.column)
             if summed_together(plans, p.column) {
-                values.bits = floats_near(b, p.column, near, rows, base, ids.len())
-                values.ords = ordinals_near(b, p.column, near, rows, base, ids.len())
+                let n = if values.sparse { values.ids.len() } else { ids.len() }
+                let own_rows: [u64] = if values.sparse { values.rows } else { rows }
+                let at_hand: [Near] = if values.sparse { [] } else { near }
+                values.bits = floats_near(b, p.column, at_hand, own_rows, base, n)
+                values.ords = ordinals_near(b, p.column, at_hand, own_rows, base, n)
                 let used: [u32] = if col.null_count() > 0 { values.ids } else { ids }
                 let wide = sum_up(values.bits, values.ords, used, groups + 1, col.data_type() is .Float32 | .Float64)
                 values.wide = move wide
@@ -517,30 +527,33 @@ priv fn total_up(b: arrow.RecordBatch, plans: [Plan], ids: [u32], rows: [u64], b
                 continue
             }
         }
+        let n = if values.sparse { values.ids.len() } else { ids.len() }
+        let own_rows: [u64] = if values.sparse { values.rows } else { rows }
+        let at_hand: [Near] = if values.sparse { [] } else { near }
         // Rows with a null value belong to a spare group at the end, so the loops needn't check.
         let used: [u32] = if col.null_count() > 0 { values.ids } else { ids }
         match p.method {
             .Tally => out.push(State { a: tally(used, groups + 1), b: [] }),
             .Floats => {
-                if values.bits.len() == 0 { values.bits = floats_near(b, p.column, near, rows, base, ids.len()) }
+                if values.bits.len() == 0 { values.bits = floats_near(b, p.column, at_hand, own_rows, base, n) }
                 out.push(State { a: sum_floats(values.bits, used, groups + 1), b: [] })
             }
             .Ints { signed } => {
-                if values.ords.len() == 0 { values.ords = ordinals_near(b, p.column, near, rows, base, ids.len()) }
+                if values.ords.len() == 0 { values.ords = ordinals_near(b, p.column, at_hand, own_rows, base, n) }
                 let dt = col.data_type()
                 let small = dt is .Int8 | .Int16 | .Int32 | .UInt8 | .UInt16 | .UInt32
                 out.push(if small { sum_small(values.ords, used, groups + 1, signed) } else { sum_ints(values.ords, used, groups + 1, signed) })
             }
             .Best { float, max } => {
-                if values.ords.len() == 0 { values.ords = ordinals_near(b, p.column, near, rows, base, ids.len()) }
+                if values.ords.len() == 0 { values.ords = ordinals_near(b, p.column, at_hand, own_rows, base, n) }
                 out.push(best_values(values.ords, used, groups + 1, float, max))
             }
-            .Decimals => out.push(sum_decimals(col, used, rows, base, groups + 1)),
+            .Decimals => out.push(sum_decimals(col, used, own_rows, base, groups + 1)),
             .BestBytes { max } => {
                 if col is .Binary(x) {
-                    let c = if rows.len() > 0 { bytes_column(x) } else if values.skip is .Some(s) { BytesColumn { skip: s, ..bytes_column(x) } } else { key_bytes(x, base, base + ids.len(), 8) }
+                    let c = if own_rows.len() > 0 { bytes_column(x) } else if values.skip is .Some(s) { BytesColumn { skip: s, ..bytes_column(x) } } else { key_bytes(x, base, base + n, 8) }
                     values.skip = .Some(c.skip)
-                    out.push(best_strings(c, used, rows, base, groups + 1, max))
+                    out.push(best_strings(c, used, own_rows, base, groups + 1, max))
                 }
             }
         }
@@ -564,6 +577,9 @@ priv fn summed_together(plans: [Plan], column: u64) -> bool {
 priv struct Values {
     /// Group per row, with nulls in the spare group. Empty when the column has no nulls.
     priv ids: Vec<u32>,
+    /// Whether nulls are left out instead, and all here is just for the rows in `rows`.
+    priv sparse: bool = false,
+    priv rows: Vec<u64> = [],
     priv ords: Vec<u64>,
     /// `f64` bits.
     priv bits: Vec<u64>,
