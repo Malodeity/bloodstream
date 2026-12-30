@@ -1,9 +1,9 @@
 /// `bloodstream`: reads and writes Parquet, CSV and JSON as Arrow record batches, and runs queries on them.
 Package {
     name: "bloodstream"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: [.Fs, .Scheduler]
     test_caps: [.Clock, .Stdio]
-    deps: [Dep { name: "arrow", source: .Blood }, Dep { name: "snappy", source: .Blood }]
+    deps: [Dep { name: "arrow", source: .Blood }, Dep { name: "snappy", source: .Blood }, Dep { name: "lz4", source: .Blood }, Dep { name: "brotli", source: .Blood }]
 }

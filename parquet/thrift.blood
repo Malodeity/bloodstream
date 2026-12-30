@@ -45,6 +45,10 @@ pub enum Error {
     InvalidThrift,
     DepthLimit,
     Overflow,
+    InvalidLz4,
+    InvalidBrotli,
+    /// A page isn't what its writer saw, going by its checksum.
+    ChecksumMismatch,
     UnsupportedCodec { code: i32 },
     UnsupportedEncoding { code: i32 },
     UnsupportedType { code: i32 },

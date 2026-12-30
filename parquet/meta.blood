@@ -86,11 +86,12 @@ pub enum Logical {
     /// An integer to divide by ten to the power of `scale`.
     Decimal { precision: i32, scale: i32 },
     Uuid,
+    Float16,
     /// A column of nothing but nulls.
     Null,
     List,
     Map,
-    /// Annotated with something this reader can't represent, such as `FLOAT16`.
+    /// Annotated with something this reader doesn't know, such as `GEOMETRY`. Read as if it weren't.
     Unsupported,
 }
 
@@ -285,6 +286,8 @@ pub struct LeafColumn {
     pub max_rep: u8,
     /// The lowest definition level that stands for an element of the innermost of those lists.
     pub slot_def: u8,
+    /// The time zone of a timestamp, if the file names it.
+    pub zone: Option<str> = .None,
 }
 
 /// A column as users see it, which may hold others.
@@ -607,6 +610,7 @@ priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> Lo
                     11 => .Null,
                     13 => .Plain,
                     14 => .Uuid,
+                    15 => .Float16,
                     _ => .Unsupported,
                 }
                 thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
@@ -1130,7 +1134,7 @@ priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } 
     let columns = build_columns(schema, mut walk)?
     let leaves = std.mem.take(mut walk.leaves)
     if col_orders.len() == leaves.len() {
-        for i in 0..leaves.len() { leaves[i].has_type_defined_order = col_orders[i] }
+        for i in 0..leaves.len() { leaves[i].has_type_defined_order = col_orders[i] && !(leaves[i].logical is .Unsupported) }
     }
     for i in 0..row_groups.len() {
         if row_groups[i].columns.len() != leaves.len() {

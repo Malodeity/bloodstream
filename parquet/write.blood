@@ -171,6 +171,7 @@ priv fn encode_logical(mut out: Vec<u8>, l: Logical) {
         .Date => thrift_write_empty_struct_field(mut out, 6, mut id),
         .Null => thrift_write_empty_struct_field(mut out, 11, mut id),
         .Uuid => thrift_write_empty_struct_field(mut out, 14, mut id),
+        .Float16 => thrift_write_empty_struct_field(mut out, 15, mut id),
         .Plain | .Unsupported => {}
     }
     out.push_byte(CT_STOP)
@@ -224,7 +225,7 @@ priv fn encode_column_chunk(mut out: Vec<u8>, m: ColumnMetaData) {
 }
 
 /// Append the footer: metadata, its length and the closing magic bytes.
-pub fn encode_footer(mut out: Vec<u8>, schema: [SchemaElement], rows: i64, groups: [RowGroup]) {
+pub fn encode_footer(mut out: Vec<u8>, schema: [SchemaElement], rows: i64, groups: [RowGroup], arrow_schema: Option<str> = .None) {
     let start = out.len()
     let last_id: i16 = 0
     thrift_write_i32_field(mut out, 1, mut last_id, 2)
@@ -243,7 +244,15 @@ pub fn encode_footer(mut out: Vec<u8>, schema: [SchemaElement], rows: i64, group
         thrift_write_i64_field(mut out, 3, mut id, groups[i].num_rows)
         out.push_byte(CT_STOP)
     }
-    thrift_write_str_field(mut out, 6, mut last_id, "bloodstream version 0.1.0 (build 0)")
+    if arrow_schema is .Some(text) {
+        thrift_write_field_header(mut out, 5, mut last_id, CT_LIST)
+        thrift_write_list_header(mut out, CT_STRUCT, 1)
+        let id: i16 = 0
+        thrift_write_str_field(mut out, 1, mut id, "ARROW:schema")
+        thrift_write_str_field(mut out, 2, mut id, text)
+        out.push_byte(CT_STOP)
+    }
+    thrift_write_str_field(mut out, 6, mut last_id, "bloodstream version 0.2.0 (build 0)")
     thrift_write_field_header(mut out, 7, mut last_id, CT_LIST)
     let leaves: u64 = 0
     for i in 0..schema.len() { if schema[i].phys_type is .Some(_) { leaves += 1 } }

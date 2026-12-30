@@ -81,8 +81,9 @@ priv fn json_part(
 /// Encode `b` as newline-delimited JSON, an object for each row.
 ///
 /// Dates and times are strings, decimals are numbers with all their digits, and NaN and infinities
-/// are null. Binary columns fail with `UnsupportedType`.
-pub fn write_json(b: arrow.RecordBatch) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+/// are null. Binary values are base64.
+pub fn write_json(b: arrow.RecordBatch) -> Vec<u8> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    if as_stored(b, true)? is .Some(x) { return write_json(x)? }
     if b.num_columns() == 0 { return [] }
     rows_text(b, json_heads(b.schema().fields), "}\n", .Json, [])?
 }

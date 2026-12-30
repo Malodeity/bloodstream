@@ -13,9 +13,11 @@ pub struct WriteOptions {
 
 /// Encode `b` as a whole Parquet file. Save it with, for example, `std.sys.Fs.write_atomic`.
 ///
-/// Every column type that [[read_parquet]] gives can be written. Timestamps keep whether they have
-/// a time zone, but not which. Dictionary and fixed-size list columns fail with `UnsupportedType`.
+/// Every column type that [[read_parquet]] gives can be written, and most others: dictionary columns as
+/// their values, lists of a fixed size as ordinary ones, and times in seconds as milliseconds. Durations
+/// fail with `UnsupportedType`.
 pub fn write_parquet(b: arrow.RecordBatch, options: WriteOptions = WriteOptions {}) -> Vec<u8> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    if as_stored(b, false)? is .Some(x) { return write_parquet(x, options)? }
     let p = start_parquet(b.schema())?
     let (pieces, groups) = encode_groups(p, b, 0, b.num_rows(), 4, options)?
     p.groups = move groups
@@ -45,8 +47,32 @@ priv fn start_parquet(s: arrow.Schema) -> ParquetFile fails { Error, arrow.Error
 
 priv fn parquet_footer(p: ParquetFile) -> Vec<u8> {
     let out: Vec<u8> = []
-    parquet.encode_footer(mut out, p.schema, p.rows.to_i64(), p.groups)
+    // Only the Arrow schema has room for the names of time zones.
+    let zones: Option<str> = if for f in p.fields { if has_zone(f.data_type) { break true } } else { false } { arrow_schema_text(p.fields) } else { .None }
+    parquet.encode_footer(mut out, p.schema, p.rows.to_i64(), p.groups, zones)
     out
+}
+
+priv fn has_zone(dt: arrow.DataType) -> bool {
+    match dt {
+        .Timestamp { timezone: .Some(z), .. } => z != "UTC",
+        .List { item } | .LargeList { item } => has_zone(item.get().data_type),
+        .Struct { fields } => for f in fields { if has_zone(f.data_type) { break true } } else { false },
+        _ => false,
+    }
+}
+
+/// The schema as writers that use Arrow put it in files: an IPC message in base64.
+priv fn arrow_schema_text(fields: Vec<arrow.Field>) -> Option<str> {
+    let stream: Option<std.bytes.Bytes> = try arrow.write_stream(arrow.Schema.new(fields.clone()), [])
+    let all = stream?
+    // Without the eight bytes that end the stream.
+    let bytes: [u8] = all.view_of()
+    let out: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(bytes.len() - 8, .Standard), 0)
+    let n = out.len()
+    let _ = std.enc.base64_encode_into(bytes[0..bytes.len() - 8], .Standard, mut out.slice_mut(0, n))
+    let text: Option<str> = try std.bytes.to_str(out)
+    text
 }
 
 /// Encode rows `first..last` as row groups that go at `offset` in the file. Gives their column chunks in order.

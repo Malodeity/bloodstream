@@ -427,6 +427,39 @@ test "text_to_parquet starts over if a late value changes a type" {
     }
 }
 
+test "CSV takes stray quotes, old line ends and times of day" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for file in ["size,at\n5\" pipe,08:30:00\nplain,23:59:59.5\n", "size,at\r5\" pipe,08:30:00\rplain,23:59:59.5\r"] {
+            let b = concat(read_csv(file)?)?
+            assert b.schema().fields[1].data_type == .Time64 { unit: .Microsecond }
+            assert text(write_json(b)?) == "{\"size\":\"5\\\" pipe\",\"at\":\"08:30:00\"}\n{\"size\":\"plain\",\"at\":\"23:59:59.500000\"}\n"
+        }
+        let bad: Option<Vec<arrow.RecordBatch>> = try read_csv("a,b\n\"1\"2,3\n")
+        assert bad is .None
+    }
+}
+
+test "dictionary, seconds and binary columns can be written" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let words = arrow.Array.Binary(arrow.BinaryArray.from_parts(.Utf8, buffer_of(offsets_from([1, 3], false)), buffer_of(std.slice.to_vec<u8>("abb")), arrow.NullBuffer.none(2), 0, 2)?)
+        let keys = arrow.PrimitiveArray.from_parts(.Int8, buffer_of([1, 0, 1]), arrow.NullBuffer.none(3), 0, 3)?
+        let times: Vec<u8> = []
+        for t in [0u64, 1, 86_400] { times.push_u64_le(t) }
+        let zoned: arrow.DataType = .Timestamp { unit: .Second, timezone: .Some("Asia/Tokyo") }
+        let cols: Vec<arrow.Array> = [
+            .Dictionary(arrow.DictionaryArray.from_parts(.Int8, false, move keys, move words)?),
+            .Primitive(arrow.PrimitiveArray.from_parts(zoned.clone(), buffer_of(move times), arrow.NullBuffer.none(3), 0, 3)?),
+            .FixedSizeBinary(arrow.FixedSizeBinaryArray.from_parts(1, buffer_of([0, 1, 255]), arrow.NullBuffer.none(3), 0, 3)?),
+        ]
+        let fields: Vec<arrow.Field> = []
+        for i in 0..3 { fields.push(arrow.Field.new(["w", "t", "b"][i], cols[i].data_type(), false)) }
+        let b = arrow.RecordBatch.new(arrow.Schema.new(move fields), move cols)?
+        let back = read_table(write_parquet(b)?, [])?
+        assert back.schema().fields[1].data_type == .Timestamp { unit: .Millisecond, timezone: .Some("Asia/Tokyo") }
+        assert text(write_csv(back)?) == "w,t,b\nbb,1970-01-01 00:00:00Z,AA==\na,1970-01-01 00:00:01Z,AQ==\nbb,1970-01-02 00:00:00Z,/w==\n"
+    }
+}
+
 test "ranges of rows to read merge, overlap and leave gaps" {
     assert common_ranges([(0, 10), (20, 30)], [(5, 25)]) == [(5, 10), (20, 25)]
     assert common_ranges([(0, 10)], [(10, 20)]).len() == 0

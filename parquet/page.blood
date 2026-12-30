@@ -38,6 +38,7 @@ priv fn next_data_page(
         scan.pos = body_end
         if hdr.page_type == .IndexPage { continue }
         if hdr.page_type == .DictionaryPage {
+            check_page(hdr, chunk[body_off..body_end])?
             let len = load_dictionary_page(hdr, chunk[body_off..body_end], codec, pt, width, mut sc)?
             scan.dict_len = .Some(len)
             scan.dict_gen += 1
@@ -47,6 +48,11 @@ priv fn next_data_page(
         if num_values > rem_rows { fail .InvalidPage }
         return (hdr, body_off, body_end, num_values)
     }
+}
+
+/// Compare a page with its checksum, if it has one.
+priv fn check_page(hdr: PageHeader, body: [u8]) fails { Error } {
+    if hdr.crc is .Some(want) { if std.hash.crc32(body) != want.to_u32() { fail .ChecksumMismatch } }
 }
 
 /// Load a dictionary page payload into the typed vector inside `sc`.
@@ -175,6 +181,7 @@ priv fn prepare_data_page(
     leaf: LeafColumn,
     mut sc: QueryScratch,
 ) -> PreparedPage fails { Error } {
+    check_page(hdr, body)?
     let is_optional = leaf.max_def > 0
     let is_nested = leaf.max_rep > 0 || leaf.max_def > 1
     if hdr.page_type == .DataPage {
@@ -199,12 +206,9 @@ priv fn prepare_data_page(
         let non_null: u64 = num_vals
         let slots = num_vals
         if is_nested {
-            if h1.def_level_encoding != .Rle || (leaf.max_rep > 0 && h1.rep_level_encoding != .Rle) {
-                fail .UnsupportedEncoding { code: encoding_code(.BitPacked) }
-            }
-            let reps: [u8] = if leaf.max_rep > 0 { read_len_prefixed(raw, mut val_off) ?? { fail .Truncated } } else { [] }
-            let defs = read_len_prefixed(raw, mut val_off) ?? { fail .Truncated }
-            let (sl, nn) = decode_levels(leaf, reps, defs, num_vals, mut sc.def_bits, mut sc.codes, mut sc.defs, mut sc.reps)?
+            let reps: [u8] = if leaf.max_rep > 0 { level_bytes(raw, mut val_off, h1.rep_level_encoding, leaf.max_rep, num_vals)? } else { [] }
+            let defs = level_bytes(raw, mut val_off, h1.def_level_encoding, leaf.max_def, num_vals)?
+            let (sl, nn) = decode_levels(leaf, reps, h1.rep_level_encoding, defs, h1.def_level_encoding, num_vals, mut sc.def_bits, mut sc.codes, mut sc.defs, mut sc.reps)?
             slots = sl
             non_null = nn
             all_valid = sl == nn
@@ -273,7 +277,7 @@ priv fn prepare_data_page(
         let non_null: u64 = num_vals - num_nulls
         let slots = num_vals
         if is_nested {
-            let (sl, nn) = decode_levels(leaf, body[0..rep_len], body[rep_len..def_len], num_vals, mut sc.def_bits, mut sc.codes, mut sc.defs, mut sc.reps)?
+            let (sl, nn) = decode_levels(leaf, body[0..rep_len], .Rle, body[rep_len..def_len], .Rle, num_vals, mut sc.def_bits, mut sc.codes, mut sc.defs, mut sc.reps)?
             slots = sl
             non_null = nn
             all_valid = sl == nn
@@ -312,12 +316,12 @@ priv fn prepare_data_page(
 /// missing list have none. Returns the number of slots and of values.
 @overflow(wrap)
 priv fn decode_levels(
-    leaf: LeafColumn, reps: [u8], defs: [u8], n: u64,
+    leaf: LeafColumn, reps: [u8], rep_encoding: Encoding, defs: [u8], def_encoding: Encoding, n: u64,
     mut def_bits: Vec<u64>, mut tmp: Vec<u32>, mut all_defs: Vec<u8>, mut all_reps: Vec<u8>,
 ) -> (u64, u64) fails { Error } {
     let at = all_defs.len()
-    if leaf.max_rep > 0 { read_levels(reps, leaf.max_rep, n, mut tmp, mut all_reps)? }
-    read_levels(defs, leaf.max_def, n, mut tmp, mut all_defs)?
+    if leaf.max_rep > 0 { read_levels(reps, rep_encoding, leaf.max_rep, n, mut tmp, mut all_reps)? }
+    read_levels(defs, def_encoding, leaf.max_def, n, mut tmp, mut all_defs)?
     let ds: [u8] = all_defs[at..at + n]
     bitset_reset(mut def_bits, n, false)?
     let bits: [u64] = def_bits.slice_mut(0, bitset_words(n))
@@ -332,9 +336,30 @@ priv fn decode_levels(
     (slots, values)
 }
 
+priv fn level_width(max: u8) -> u64 { (8 - max.leading_zeros()).to_u64() }
+
+/// The bytes of a V1 page's levels from `at` on, moving that past them.
+priv fn level_bytes(raw: [u8], mut at: u64, encoding: Encoding, max: u8, n: u64) -> [u8] from { raw } fails { Error } {
+    if encoding == .Rle { return read_len_prefixed(raw, mut at) ?? { fail .Truncated } }
+    if encoding != .BitPacked { fail .UnsupportedEncoding { code: encoding_code(encoding) } }
+    let from = at
+    at += (n * level_width(max) + 7) / 8
+    if at > raw.len() { fail .Truncated }
+    raw[from..at]
+}
+
 /// Append `n` levels of at most `max` to `out`.
-priv fn read_levels(src: [u8], max: u8, n: u64, mut tmp: Vec<u32>, mut out: Vec<u8>) fails { Error } {
-    let _ = decode_rle_u32(src, (8 - max.leading_zeros()).to_u64(), n, mut tmp)?
+priv fn read_levels(src: [u8], encoding: Encoding, max: u8, n: u64, mut tmp: Vec<u32>, mut out: Vec<u8>) fails { Error } {
+    let width = level_width(max)
+    if encoding == .BitPacked {
+        // Highest bit first, unlike everywhere else.
+        tmp.clear()
+        for i in 0..n {
+            let v: u32 = 0
+            for k in i * width..(i + 1) * width { v = (v << 1) | ((src[k / 8] >> (7 - k % 8).to_u8()) & 1).to_u32() }
+            tmp.push(v)
+        }
+    } else { let _ = decode_rle_u32(src, width, n, mut tmp)? }
     let at = out.len()
     out.resize_u8(at + n, 0)
     let dst: [u8] = out.slice_mut(at, at + n)
