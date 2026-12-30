@@ -97,7 +97,7 @@ Still open:
 | Saving durations | An error | Parquet has no such type |
 | Nested columns (lists, structs) in a huge block | Read whole, so they need more memory | Rows are harder to find in them |
 | CSV times finer than a microsecond | Stay text | Rounding them would lose digits |
-| Graphics cards (GPU) | Not used | In our trials on a Mac, a GPU added up and grouped numbers 2 to 3 times faster than a simple loop on the processor. But everyone who uses `bloodstream` would have to allow C code, and Macs' GPUs can't add up 64-bit decimal numbers |
+| Graphics cards (GPU) | Not used | In our trials on a Mac, a GPU grouped numbers 2 to 3 times faster than a simple loop on the processor. But everyone who uses `bloodstream` would have to allow C code, and Macs' GPUs have no 64-bit floating-point numbers |
 
 A few things are choices, not gaps: whole numbers too big for 64 bits become floating-point numbers in
 CSV unless you give a type, and a map column reads as a list of key and value pairs.
