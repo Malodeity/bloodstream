@@ -1,0 +1,224 @@
+/// Query results straight to a file.
+namespace bloodstream
+
+/// What kind of file to write.
+@derive(Copy)
+pub enum Format {
+    Parquet(WriteOptions),
+    /// With this delimiter, and column names in the first line.
+    Csv(u8),
+    /// One object a line.
+    Json,
+}
+
+/// Run a query as [[query_each]] does, and write the result to a file, which may be bigger than
+/// memory too. Gives how many rows it has.
+///
+/// The file only appears at `path` once it's complete, and replaces one that's already there.
+pub fn query_to(
+    file: [u8], q: Query, options: StreamOptions, path: str, format: Format,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 420)?
+    let rows = try { fill_file(staged, file, q, options, format)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        }
+    }
+    std.sys.AtomicFile.commit_with(move staged, .None)?
+    rows
+}
+
+priv fn fill_file(
+    staged: std.sys.AtomicFile, file: [u8], q: Query, options: StreamOptions, format: Format,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(std.sys.AtomicFile.temp_path(staged), .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if format is .Parquet(o) { if copy_groups(fd, file, q, options, o)? is .Some(rows) { return rows } }
+    let w = Writer { format, least: std.tasks.Tasks.width() }
+    let bad_write: Option<std.sys.IoError> = .None
+    let failed = false
+    let size: u64 = 0
+    query_each(file, q, options) { move b =>
+        w.held += weigh(b)
+        w.held_rows += b.num_rows()
+        w.waiting.push(move b)
+        if is_full(w) {
+            let bytes: Option<Vec<Vec<u8>>> = try encode_waiting(mut w, false)
+            if bytes is .Some(ps) { bad_write = write_pieces(fd, mut size, ps) } else { failed = true }
+        }
+        !failed && bad_write is .None
+    }?
+    if bad_write is .Some(e) { fail e }
+    // What failed to encode does so again, and this time says why.
+    let last = encode_waiting(mut w, true)?
+    if write_pieces(fd, mut size, last) is .Some(e) { fail e }
+    w.rows
+}
+
+/// Turn every row group into one of the new file on its own, if the query only picks columns.
+/// That needs no steps, so that no core ever waits.
+priv fn copy_groups(
+    fd: std.os.Fd, file: [u8], q: Query, options: StreamOptions, o: WriteOptions,
+) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+    if q.filter is .Some(_) || q.group.len() > 0 || q.aggs.len() > 0 || q.having is .Some(_) || q.sort.len() > 0 { return .None }
+    if q.limit is .Some(_) || q.joins.len() > 0 || options.joins.len() > 0 { return .None }
+    let meta = parquet.read_metadata(file)?
+    let schema = schema_of(meta)?
+    let groups = meta.row_groups.len()
+    let whole: u64 = 0
+    for g in meta.row_groups {
+        let n = g.num_rows.to_u64()
+        if n > o.row_group_rows * 2 { return .None }
+        if n >= o.row_group_rows / 2 { whole += 1 }
+    }
+    // The last one is often small.
+    if groups == 0 || whole + 1 < groups { return .None }
+    let wanted = columns_used(q, schema)
+    let src = Source { file, meta, schema, check: .None, coded: [] }
+    let p = start_parquet(all_nullable(selected(arrow.RecordBatch.new_empty(src.schema.project(wanted)?)?, q)?.schema()))?
+    let end = std.sync.Atomic.new<u64>(4)
+    let done = std.tasks.par_map_dynamic(numbers(groups), 1) { g =>
+        let got: Option<Vec<parquet.RowGroup>> = try copy_group(fd, end, src, g, wanted, q, p, o)
+        got
+    }
+    let at: u64 = 0
+    for d in move done {
+        let some = d ?? copy_group(fd, end, src, at, wanted, q, p, o)?
+        at += 1
+        for g in some {
+            p.rows += g.num_rows.to_u64()
+            p.groups.push(g.clone())
+        }
+    }
+    write_whole(fd, 0, "PAR1")?
+    write_whole(fd, end.into_inner(), parquet_footer(p))?
+    .Some(p.rows)
+}
+
+priv fn copy_group(
+    fd: std.os.Fd, end: std.sync.Atomic<u64>, src: Source, group: u64, wanted: [u64], q: Query, p: ParquetFile, o: WriteOptions,
+) -> Vec<parquet.RowGroup> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
+    let read = read_matching(src, group, wanted, true)?
+    let b = selected(move read.batch, q)?
+    let n = std.num.max(b.num_rows(), 1)
+    let (pieces, groups) = encode_groups(p, b, 0, WriteOptions { row_group_rows: n, ..o })?
+    let bytes = join_text("", pieces)
+    let at = end.fetch_add(bytes.len(), .AcqRel)
+    write_whole(fd, at, bytes)?
+    for i in 0..groups.len() { for c in 0..groups[i].columns.len() {
+        if groups[i].columns[c].meta_data is .Some(m) {
+            let moved = m.clone()
+            moved.data_page_offset += at.to_i64()
+            if moved.dictionary_page_offset is .Some(d) { moved.dictionary_page_offset = .Some(d + at.to_i64()) }
+            groups[i].columns[c].meta_data = .Some(move moved)
+        }
+    } }
+    groups
+}
+
+/// Rows to come may have nulls where the first ones don't.
+priv fn all_nullable(s: arrow.Schema) -> arrow.Schema {
+    let fields: Vec<arrow.Field> = []
+    for f in s.fields { fields.push(arrow.Field { nullable: true, ..f.clone() }) }
+    arrow.Schema.new(move fields)
+}
+
+/// A file that's being written, and rows that are yet to go to it.
+priv struct Writer {
+    priv format: Format,
+    /// The fewest row groups to write at a time, for as long as they aren't too big.
+    priv least: u64,
+    priv waiting: Vec<arrow.RecordBatch> = [],
+    priv held: u64 = 0,
+    priv held_rows: u64 = 0,
+    priv parquet: Option<ParquetFile> = .None,
+    priv started: bool = false,
+    priv at: u64 = 0,
+    priv rows: u64 = 0,
+}
+
+/// Whether there's enough to keep every core busy.
+priv fn is_full(w: Writer) -> bool {
+    if w.held >= w.least * STEP { return true }
+    match w.format {
+        .Parquet(o) => w.held_rows >= o.row_group_rows * w.least * 4,
+        _ => w.held_rows >= TEXT_ROWS * w.least * 16,
+    }
+}
+
+/// Write the pieces from `at` on, and move that past them.
+priv fn write_pieces(fd: std.os.Fd, mut at: u64, pieces: [Vec<u8>]) -> Option<std.sys.IoError> needs { std.sys.Fs, std.tasks.Tasks } {
+    // Which piece, from where in it, and where that goes in the file.
+    let jobs: Vec<(u64, u64, u64)> = []
+    for i in 0..pieces.len() {
+        for k in 0..(pieces[i].len() + WRITE - 1) / WRITE { jobs.push((i, k * WRITE, at + k * WRITE)) }
+        at += pieces[i].len()
+    }
+    let done = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        let p: [u8] = pieces[j.0]
+        let failed: Option<std.sys.IoError> = .None
+        try { write_whole(fd, j.2, p[j.1..std.num.min(j.1 + WRITE, p.len())])? } catch { e => failed = .Some(e) }
+        failed
+    }
+    for d in move done { if d is .Some(e) { return .Some(e) } }
+    .None
+}
+
+/// Bytes that a task writes at a time.
+priv const WRITE: u64 = 1 << 22
+
+/// Turn the rows that wait into the file's next bytes. Without `last`, rows that don't fill a row
+/// group go on waiting. Changes nothing if it fails.
+priv fn encode_waiting(mut w: Writer, last: bool) -> Vec<Vec<u8>> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let out: Vec<Vec<u8>> = []
+    if w.waiting.len() == 0 && !last { return out }
+    let all = if w.waiting.len() > 0 { concat(w.waiting)? } else { arrow.RecordBatch.new_empty(arrow.Schema.new([]))? }
+    let n = all.num_rows()
+    let rest: Vec<arrow.RecordBatch> = []
+    match w.format {
+        .Parquet(o) => {
+            let p = if w.parquet is .Some(started) { started.clone() } else {
+                start_parquet(all_nullable(all.schema()))?
+            }
+            let at = w.at
+            if !w.started {
+                out.push(['P', 'A', 'R', '1'])
+                at = 4
+            }
+            let size = std.num.max(o.row_group_rows, 1)
+            let now = if last || n < size { n } else { n / size * size }
+            if now < n { rest.push(all.slice(now, n - now)?) }
+            if n > 0 {
+                let (pieces, groups) = encode_groups(p, if now < n { all.into_slice(0, now)? } else { move all }, at, o)?
+                for x in pieces { at += x.len() }
+                out.append_move(move pieces)
+                p.groups.append_move(move groups)
+                p.rows += now
+            }
+            if last { out.push(parquet_footer(p)) }
+            w.rows += now
+            w.at = at
+            w.parquet = .Some(move p)
+        }
+        .Csv(delimiter) => {
+            let (first, heads) = csv_heads(all.schema(), delimiter, true)
+            if w.started { first = [] }
+            out.push(if all.num_columns() == 0 { [] } else { rows_text(all, heads, "\n", .Csv(delimiter), first)? })
+            w.rows += n
+        }
+        .Json => {
+            if all.num_columns() > 0 { out.push(rows_text(all, json_heads(all.schema().fields), "}\n", .Json, [])?) }
+            w.rows += n
+        }
+    }
+    w.started = true
+    w.held = 0
+    w.held_rows = 0
+    for r in rest {
+        w.held += weigh(r)
+        w.held_rows += r.num_rows()
+    }
+    w.waiting = move rest
+    out
+}

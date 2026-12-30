@@ -16,12 +16,44 @@ pub struct WriteOptions {
 /// Every column type that [[read_parquet]] gives can be written. Timestamps keep whether they have
 /// a time zone, but not which. Dictionary and fixed-size list columns fail with `UnsupportedType`.
 pub fn write_parquet(b: arrow.RecordBatch, options: WriteOptions = WriteOptions {}) -> Vec<u8> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
-    let schema: Vec<parquet.SchemaElement> = [plain_element("schema", .None, .None, .Some(b.num_columns().to_i32()), .Plain)]
+    let p = start_parquet(b.schema())?
+    let (pieces, groups) = encode_groups(p, b, 4, options)?
+    p.groups = move groups
+    p.rows = b.num_rows()
+    pieces.push(parquet_footer(p))
+    join_text("PAR1", pieces)
+}
+
+/// A Parquet file that's being written.
+priv struct ParquetFile {
+    priv fields: Vec<arrow.Field>,
+    priv schema: Vec<parquet.SchemaElement>,
+    priv leaves: Vec<Leaf>,
+    priv groups: Vec<parquet.RowGroup> = [],
+    priv rows: u64 = 0,
+}
+
+priv fn start_parquet(s: arrow.Schema) -> ParquetFile fails { Error, arrow.Error } {
+    let schema: Vec<parquet.SchemaElement> = [plain_element("schema", .None, .None, .Some(s.num_fields().to_i32()), .Plain)]
     let leaves: Vec<Leaf> = []
-    for c in 0..b.num_columns() {
-        let f = b.schema().fields[c].clone()
+    for c in 0..s.num_fields() {
+        let f = s.fields[c].clone()
         add_field(f, f.name, Leaf { column: c, route: [], path: [], phys: .Int32, logical: .Plain, width: 0, max_def: 0, max_rep: 0 }, mut schema, mut leaves)?
     }
+    ParquetFile { fields: s.fields.clone(), schema: move schema, leaves: move leaves }
+}
+
+priv fn parquet_footer(p: ParquetFile) -> Vec<u8> {
+    let out: Vec<u8> = []
+    parquet.encode_footer(mut out, p.schema, p.rows.to_i64(), p.groups)
+    out
+}
+
+/// Encode rows as row groups that go at `offset` in the file. Gives their column chunks in order.
+priv fn encode_groups(
+    p: ParquetFile, b: arrow.RecordBatch, offset: u64, options: WriteOptions,
+) -> (Vec<Vec<u8>>, Vec<parquet.RowGroup>) needs { std.tasks.Tasks } fails { arrow.Error } {
+    let leaves: Vec<Leaf> = p.leaves.clone()
     let size = std.num.max(options.row_group_rows, 1)
     let n = b.num_rows()
     let jobs: Vec<(u64, u64)> = []
@@ -30,7 +62,7 @@ pub fn write_parquet(b: arrow.RecordBatch, options: WriteOptions = WriteOptions 
         let from = j.0 * size
         let e = Entries { flat: true, from, to: std.num.min(from + size, n), defs: [], reps: [], at: [], rep: 0 }
         let leaf = leaves.get_view(j.1)
-        let c: Option<Chunk> = if leaf is .Some(l) { shred(b.column(l.column), b.schema().fields[l.column].nullable, l, 0, move e, options.codec) } else { .None }
+        let c: Option<Chunk> = if leaf is .Some(l) { shred(b.column(l.column), p.fields[l.column].nullable, l, 0, move e, options.codec) } else { .None }
         c
     }
     let chunks: Vec<Chunk> = []
@@ -38,7 +70,7 @@ pub fn write_parquet(b: arrow.RecordBatch, options: WriteOptions = WriteOptions 
     for c in move done { chunks.push(c ?? { fail arrow.Error.SizeLimit }) }
 
     let starts: Vec<u64> = []
-    let at: u64 = 4
+    let at = offset
     for c in chunks {
         starts.push(at)
         at += c.bytes.len()
@@ -70,12 +102,9 @@ pub fn write_parquet(b: arrow.RecordBatch, options: WriteOptions = WriteOptions 
         groups.push(parquet.RowGroup { columns: move columns, total_byte_size: total, num_rows: rows.to_i64(), file_offset: .None, total_compressed_size: .None })
     }
 
-    let footer: Vec<u8> = []
-    parquet.encode_footer(mut footer, schema, n.to_i64(), groups)
     let pieces: Vec<Vec<u8>> = []
     for c in move chunks { pieces.push(c.bytes) }
-    pieces.push(move footer)
-    join_text("PAR1", pieces)
+    (move pieces, move groups)
 }
 
 /// A Parquet column to write, and how to get to it.

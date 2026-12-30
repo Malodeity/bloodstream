@@ -34,7 +34,7 @@ pub struct WithFile {
 /// Gives the same rows as [[query]]. Sorted results come in the same order too. Otherwise the order
 /// can differ once groups or joins go to disk.
 pub fn query_each(
-    file: [u8], q: Query, options: StreamOptions, each: |arrow.RecordBatch| -> bool from { each },
+    file: [u8], q: Query, options: StreamOptions, each: |move arrow.RecordBatch| -> bool from { each },
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error, std.sys.IoError } {
     // Bigger steps than this only make for more cache misses.
     let share = std.num.min(memory_to_use(options) / 6, std.num.min(std.tasks.Tasks.width() * STEP, 1 << 30))
@@ -397,7 +397,7 @@ priv fn deal_onto(
 
 /// Take rows through the joins from number `at` on, and then the rest of the query.
 priv fn add_rows(
-    mut st: Stage, q: Query, joins: [WithFile], at: u64, move batches: Vec<arrow.RecordBatch>, each: |arrow.RecordBatch| -> bool from { each },
+    mut st: Stage, q: Query, joins: [WithFile], at: u64, move batches: Vec<arrow.RecordBatch>, each: |move arrow.RecordBatch| -> bool from { each },
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
     let spilled: Option<u64> = for i in at..joins.len() { if st.joins[i].whole is .None { break .Some(i) } } else { .None }
     if spilled is .Some(i) {
@@ -467,7 +467,7 @@ priv fn spill_left(mut st: Stage, j: WithFile, i: u64) needs { std.sys.Fs, std.t
 
 /// Join what was dealt out, part by part.
 priv fn finish_join(
-    mut st: Stage, q: Query, joins: [WithFile], i: u64, each: |arrow.RecordBatch| -> bool from { each },
+    mut st: Stage, q: Query, joins: [WithFile], i: u64, each: |move arrow.RecordBatch| -> bool from { each },
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
     if st.joins[i].whole is .Some(_) { return }
     let j: WithFile = joins[i]
@@ -523,7 +523,7 @@ priv fn join_some(
 /// Join a part that's too big to go along with others.
 priv fn join_in_turns(
     mut st: Stage, q: Query, joins: [WithFile], i: u64, left_file: [u8], left: Spill, right_file: [u8], right: Spill, part: u64,
-    each: |arrow.RecordBatch| -> bool from { each },
+    each: |move arrow.RecordBatch| -> bool from { each },
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
     let j: WithFile = joins[i]
     let keep = kept_after(st, i)
@@ -577,7 +577,7 @@ priv fn bundles(s: Spill, part: u64, most: u64) -> Vec<Vec<Block>> {
 
 /// Take rows that are past every join.
 priv fn add_joined(
-    mut st: Stage, q: Query, move b: arrow.RecordBatch, each: |arrow.RecordBatch| -> bool from { each },
+    mut st: Stage, q: Query, move b: arrow.RecordBatch, each: |move arrow.RecordBatch| -> bool from { each },
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
     if st.plans.len() == 0 && st.key_at.len() == 0 { return add_result(mut st, q, move b, each)? }
     st.totals_held += weigh(b)
@@ -674,7 +674,7 @@ priv fn raw_columns(st: Stage) -> (Vec<u64>, Vec<u64>) {
 
 /// Hand every group on, with its aggregates.
 priv fn finish_totals(
-    mut st: Stage, q: Query, empty: arrow.RecordBatch, each: |arrow.RecordBatch| -> bool from { each },
+    mut st: Stage, q: Query, empty: arrow.RecordBatch, each: |move arrow.RecordBatch| -> bool from { each },
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
     if st.totals is .None {
         if st.sums.len() == 0 {
@@ -745,7 +745,7 @@ priv fn finish_part(
 
 /// Take rows that only need `having`, `sort`, `limit` and `select`.
 priv fn add_result(
-    mut st: Stage, q: Query, move b: arrow.RecordBatch, each: |arrow.RecordBatch| -> bool from { each },
+    mut st: Stage, q: Query, move b: arrow.RecordBatch, each: |move arrow.RecordBatch| -> bool from { each },
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
     if st.done { return }
     if q.having is .Some(f) { b = filter_batch(b, f)? }
@@ -805,7 +805,7 @@ priv struct Loaded {
 
 /// Hand over what's left. `empty` has the result's columns before `select`.
 priv fn finish_rows(
-    mut st: Stage, q: Query, empty: arrow.RecordBatch, each: |arrow.RecordBatch| -> bool from { each },
+    mut st: Stage, q: Query, empty: arrow.RecordBatch, each: |move arrow.RecordBatch| -> bool from { each },
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
     if !st.done && st.rows.len() > 0 {
         if st.runs is .None {
@@ -813,7 +813,7 @@ priv fn finish_rows(
             let all = concat(parts)?
             parts = []
             let rows = match q.limit { .Some(k) => first_rows(all, q.sort, k)?, .None => sort_indices(all, q.sort)? }
-            send(mut st, q, gather_batch(all, rows)?, each)?
+            send(mut st, q, gather_some(all, q.select, rows)?, each)?
         } else { spill_run(mut st, q)? }
     }
     if st.runs is .Some(_) && !st.done { merge_runs(mut st, q, each)? }
@@ -828,7 +828,7 @@ priv fn finish_rows(
 /// Blocks are read in the order of their first rows. Whatever sorts before the first row of the
 /// next block can't be beaten by anything still on disk, so it goes out.
 priv fn merge_runs(
-    mut st: Stage, q: Query, each: |arrow.RecordBatch| -> bool from { each },
+    mut st: Stage, q: Query, each: |move arrow.RecordBatch| -> bool from { each },
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, arrow.Error, std.sys.IoError } {
     let s = std.mem.take(mut st.runs) ?? { return }
     let firsts = std.mem.take(mut st.heads)
@@ -898,14 +898,14 @@ priv fn merge_runs(
         }
         loaded = move left
         if q.limit is .Some(k) { ready = std.num.min(ready, k - st.sent) }
-        if ready > 0 { send(mut st, q, gather_batch(all, order[0..ready])?, each)? }
+        if ready > 0 { send(mut st, q, gather_some(all, q.select, order[0..ready])?, each)? }
     }
 }
 
 /// Hand over rows that are ready.
 priv fn send(
-    mut st: Stage, q: Query, move b: arrow.RecordBatch, each: |arrow.RecordBatch| -> bool from { each },
-) fails { Error, arrow.Error } {
+    mut st: Stage, q: Query, move b: arrow.RecordBatch, each: |move arrow.RecordBatch| -> bool from { each },
+) needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     if q.limit is .Some(k) {
         let left = k - st.sent
         if left <= b.num_rows() {
@@ -918,9 +918,17 @@ priv fn send(
     if !each(selected(move b, q)?) { st.done = true }
 }
 
-priv fn selected(move b: arrow.RecordBatch, q: Query) -> arrow.RecordBatch fails { Error, arrow.Error } {
+priv fn selected(move b: arrow.RecordBatch, q: Query) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     if q.select.len() == 0 { return b }
     let at: Vec<u64> = []
     for name in q.select { at.push(column_index(b, name)?) }
-    b.project(at)?
+    if at == numbers(b.num_columns()) { return b }
+    let n = b.num_rows()
+    let done = std.tasks.par_map_dynamic(at, 1) { i =>
+        let a: Option<arrow.Array> = try b.column(i).slice(0, n)
+        a
+    }
+    let cols: Vec<arrow.Array> = []
+    for a in move done { cols.push(a ?? b.column(at[cols.len()]).slice(0, n)?) }
+    with_columns(b.schema().project(at)?, move cols, n)?
 }

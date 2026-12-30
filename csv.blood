@@ -113,9 +113,15 @@ pub fn read_csv(file: [u8], options: CsvOptions = CsvOptions {}) -> Vec<arrow.Re
 /// Nulls are empty and empty strings are `""`. Lists and structs are written as JSON. Binary columns
 /// fail with `UnsupportedType`.
 pub fn write_csv(b: arrow.RecordBatch, delimiter: u8 = ',', header: bool = true) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let (first, heads) = csv_heads(b.schema(), delimiter, header)
+    rows_text(b, heads, "\n", .Csv(delimiter), first)?
+}
+
+/// The header line, if any, and what goes before each column's values.
+priv fn csv_heads(s: arrow.Schema, delimiter: u8, header: bool) -> (Vec<u8>, Vec<Vec<u8>>) {
     let first: Vec<u8> = []
     let heads: Vec<Vec<u8>> = []
-    for f in b.schema().fields {
+    for f in s.fields {
         if header {
             if heads.len() > 0 { first.push_byte(delimiter) }
             let quote = f.name.len() == 0 || needs_quotes(f.name, delimiter)
@@ -130,7 +136,7 @@ pub fn write_csv(b: arrow.RecordBatch, delimiter: u8 = ',', header: bool = true)
         heads.push(if heads.len() == 0 { [] } else { [delimiter] })
     }
     if header { first.push_byte('\n') }
-    rows_text(b, heads, "\n", .Csv(delimiter), first)?
+    (move first, move heads)
 }
 
 /// Where the row that `at` is in ends, after its newline. `inside` tells if `at` is in a quoted field.

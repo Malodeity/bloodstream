@@ -479,8 +479,9 @@ priv fn sorted(b: arrow.RecordBatch, q: Query) -> arrow.RecordBatch needs { std.
     gather_some(b, q.select, rows)?
 }
 
-/// [[gather_batch]] for the named columns, in that order.
+/// [[gather_batch]] for the named columns, in that order, or all if there are no names.
 priv fn gather_some(b: arrow.RecordBatch, names: [str], rows: [u64]) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    if names.len() == 0 { return gather_batch(b, rows)? }
     let fields: Vec<arrow.Field> = []
     let cols: Vec<arrow.Array> = []
     for name in names {
