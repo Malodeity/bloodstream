@@ -25,6 +25,12 @@ priv fn numbers(n: u64) -> Vec<u64> {
 
 /// Lay vectors end to end.
 priv fn join_parts(parts: [Vec<u64>]) -> Vec<u64> needs { std.tasks.Tasks } {
+    let views: Vec<[u64]> = Vec.with_capacity(parts.len())
+    for p in parts { views.push(p.view_of()) }
+    join_views(views)
+}
+
+priv fn join_views(parts: [[u64]]) -> Vec<u64> needs { std.tasks.Tasks } {
     let starts: Vec<u64> = [0]
     let n: u64 = 0
     for p in parts {
@@ -735,7 +741,7 @@ priv fn encode_carried(dealt: [Dealt], s: u64, tags: [u64], extra: [u64]) -> Cod
 
 /// Keys that first appear in chunk `k`, in row order: the split and code of each, and its row.
 /// `firsts[s]` holds split `s`'s first rows, ascending.
-priv fn first_seen(firsts: [Vec<u64>], k: u64) -> (Vec<u64>, Vec<u64>) {
+priv fn first_seen(firsts: [[u64]], k: u64) -> (Vec<u64>, Vec<u64>) {
     let from = k * CHUNK
     let window: Vec<u64> = Vec.filled(CHUNK, 0)
     let count: u64 = 0
@@ -769,13 +775,13 @@ priv fn encode_split(t: Tags, check: Option<BytesColumn>) -> Codes needs { std.t
         deal_tags(tags[k * CHUNK..chunk_end(k, n)], extra_of(t, k * CHUNK, chunk_end(k, n)), check, k * CHUNK)
     }
     let parts = std.tasks.par_map_dynamic(numbers(SPLIT_COUNT), 1) { s => number_split(dealt, s, check).keys }
-    let firsts: Vec<Vec<u64>> = []
+    let firsts: Vec<[u64]> = []
     let bases: Vec<u64> = []
     let count: u64 = 0
     for p in parts {
         bases.push(count)
         count += p.first_row.len()
-        firsts.push(p.first_row.clone())
+        firsts.push(p.first_row.view_of())
     }
     let seen = std.tasks.par_map_dynamic(chunks(n), 1) { k => first_seen(firsts, k) }
     let map: Vec<u32> = Vec.filled(count, 0)
@@ -1183,6 +1189,49 @@ priv fn join_tags(
     let right_codes = r.codes.clone()
     clear_codes(mut right_codes, right_ok)
     JoinCodes { left: move codes, right: move right_codes, count, unique: false }
+}
+
+/// A right side with one key that's a number, ready for any number of left sides.
+priv struct NumberTable {
+    /// The code for each tag from `lo` on, or empty if they're too far apart for that.
+    priv dense: Vec<u32>,
+    priv lo: u64,
+    priv hashed: KeyTable,
+    /// Without it, codes are row numbers.
+    priv lists: Option<RowLists>,
+}
+
+/// `None` if the key isn't a number.
+@overflow(wrap)
+priv fn number_table(a: arrow.Array) -> Option<NumberTable> needs { std.tasks.Tasks } {
+    let right = plain(ordinals(a)?)
+    let ok = valid_flags(a)
+    let (lo, span) = tag_range(right.tags)
+    let is_dense = right.tags.len() > 0 && span < right.tags.len() * 8 + CHUNK
+    let none = KeyTable { slots: [0], keys: [] }
+    if is_dense {
+        if row_table(right.tags, ok, lo, span) is .Some(table) { return .Some(NumberTable { dense: move table, lo, hashed: move none, lists: .None }) }
+    }
+    let r = encode(right, .None)
+    let codes = r.codes.clone()
+    clear_codes(mut codes, ok)
+    let lists: Option<RowLists> = .Some(row_lists(codes, r.first_row.len()))
+    if !is_dense { return .Some(NumberTable { dense: [], lo, hashed: key_table(right, .None, r.first_row), lists: move lists }) }
+    let table: Vec<u32> = Vec.filled(span + 1, NO_CODE)
+    for c in 0..r.first_row.len() { table[right.tags[r.first_row[c]] - lo] = c.to_u32() }
+    .Some(NumberTable { dense: move table, lo, hashed: move none, lists: move lists })
+}
+
+/// The code of every left tag, or `NO_CODE`.
+priv fn look_up_all(t: NumberTable, tags: [u64], ok: [bool]) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n = tags.len()
+    let codes: Vec<u32> = Vec.filled(n, NO_CODE)
+    std.tasks.par_for_chunks_mut(mut codes.slice_mut(0, n), CHUNK) { k, mut dst =>
+        let own: [u64] = tags[k * CHUNK..k * CHUNK + dst.len()]
+        if t.dense.len() > 0 { look_up_dense(t.dense, t.lo, own, mut dst) } else { look_up_numbers(t.hashed, own, mut dst) }
+    }
+    clear_codes(mut codes, ok)
+    codes
 }
 
 /// Which row holds each tag, or `None` if two valid rows share one.

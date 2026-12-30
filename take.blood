@@ -34,7 +34,7 @@ priv fn gather_batch(b: arrow.RecordBatch, rows: [u64]) -> arrow.RecordBatch nee
     let cols: Vec<arrow.Array> = Vec.with_capacity(b.num_columns())
     // A task can't pass on several kinds of error, so a failed column runs again here to raise its own.
     for a in move done { cols.push(a ?? gather(b.column(cols.len()), rows, false)?) }
-    arrow.RecordBatch.with_row_count(b.schema().to_owned(), move cols, rows.len())?
+    with_columns(b.schema(), move cols, rows.len())?
 }
 
 /// [[gather]] with gaps for column `i` of a batch, giving strings where `names[i]` has them and the
@@ -80,9 +80,9 @@ priv fn gather(a: arrow.Array, rows: [u64], gaps: bool) -> arrow.Array needs { s
             )?)
         }
         .Binary(x) => {
-            let (offsets, data) = gather_strings(x, rows)?
+            let (offsets, data) = gather_strings(x, rows)
             arrow.Array.Binary(arrow.BinaryArray.from_parts(
-                binary_kind(x), buffer_of(move offsets), buffer_of(move data), move nulls, 0, n,
+                kind_for(x, data.len()), buffer_of(move offsets), buffer_of(move data), move nulls, 0, n,
             )?)
         }
         .Null(_) => arrow.Array.Null(arrow.NullArray.new(n)),
@@ -213,13 +213,19 @@ priv fn span_of(x: arrow.BinaryArray, col: BytesColumn, has_nulls: bool, r: u64)
     if r == NO_ROW || (has_nulls && !x.is_valid(r)) { (0, 0) } else { bounds_of(col, r) }
 }
 
-/// The offsets and bytes for the gathered rows.
+/// The type for strings like those of `x` that take `bytes` in all: one with room for that.
+priv fn kind_for(x: arrow.BinaryArray, bytes: u64) -> arrow.BinaryKind {
+    let kind = binary_kind(x)
+    if bytes <= std.i32.MAX.to_u64() { return kind }
+    match kind { .Utf8 | .LargeUtf8 => .LargeUtf8, .Binary | .LargeBinary => .LargeBinary }
+}
+
+/// The offsets and bytes for the gathered rows. Offsets have 64 bits if 32 won't do.
 @overflow(wrap)
-priv fn gather_strings(x: arrow.BinaryArray, rows: [u64]) -> (Vec<u8>, Vec<u8>) needs { std.tasks.Tasks } fails { arrow.Error } {
+priv fn gather_strings(x: arrow.BinaryArray, rows: [u64]) -> (Vec<u8>, Vec<u8>) needs { std.tasks.Tasks } {
     let n = rows.len()
     let col = bytes_column(x)
     let has_nulls = x.null_count() > 0
-    let w: u64 = if col.large { 8 } else { 4 }
     // First each chunk's ends counted from its own start, then moved to where the chunk starts.
     let ends: Vec<u64> = Vec.filled(n, 0)
     std.tasks.par_for_chunks_mut(mut ends.slice_mut(0, n), CHUNK) { k, mut dst =>
@@ -236,7 +242,7 @@ priv fn gather_strings(x: arrow.BinaryArray, rows: [u64]) -> (Vec<u8>, Vec<u8>) 
         starts.push(total)
         total += ends[chunk_end(k, n) - 1]
     }
-    if !col.large && total > std.i32.MAX.to_u64() { fail arrow.Error.IntegerOverflow }
+    let w: u64 = if col.large || total > std.i32.MAX.to_u64() { 8 } else { 4 }
     let offsets: Vec<u8> = Vec.filled((n + 1) * w, 0)
     std.tasks.par_for_chunks_mut(mut offsets.slice_mut(w, (n + 1) * w), CHUNK * w) { k, mut dst =>
         let base = starts[k]
@@ -285,7 +291,7 @@ pub fn concat(batches: [arrow.RecordBatch]) -> arrow.RecordBatch needs { std.tas
         if b.num_columns() != schema.num_fields() { fail Error.SchemaMismatch }
         for i in 0..schema.num_fields() {
             if b.schema().fields[i].name != schema.fields[i].name
-                || b.schema().fields[i].data_type != schema.fields[i].data_type { fail Error.SchemaMismatch }
+                || !joins_up(b.schema().fields[i].data_type, schema.fields[i].data_type) { fail Error.SchemaMismatch }
             if b.schema().fields[i].nullable { schema.fields[i].nullable = true }
         }
         rows += b.num_rows()
@@ -297,7 +303,13 @@ pub fn concat(batches: [arrow.RecordBatch]) -> arrow.RecordBatch needs { std.tas
     }
     // A task can't pass on several kinds of error, so a failed column runs again here to raise its own.
     for r in move done { cols.push(r ?? concat_column(batches, cols.len(), rows)?) }
-    arrow.RecordBatch.with_row_count(move schema, move cols, rows)?
+    // Strings may have got a type with more room.
+    with_columns(schema, move cols, rows)?
+}
+
+/// Whether columns of these types can go end to end. Strings may differ in how much room they have.
+priv fn joins_up(a: arrow.DataType, b: arrow.DataType) -> bool {
+    a == b || a is .Utf8 | .LargeUtf8 && b is .Utf8 | .LargeUtf8 || a is .Binary | .LargeBinary && b is .Binary | .LargeBinary
 }
 
 /// Columns that aren't in a batch yet, as those can't be taken out of one again.
@@ -398,8 +410,7 @@ priv fn concat_flat(batches: [arrow.RecordBatch], c: u64, rows: u64) -> arrow.Ar
         valid = arrow.NullBuffer.from_buffer(buffer_of(move bits), 0, rows)?
     }
     let total = byte_starts[batches.len()]
-    let large = if batches[0].column(c) is .Binary(x) { x.is_large() } else { true }
-    if !large && total > std.i32.MAX.to_u64() { fail arrow.Error.IntegerOverflow }
+    let large = total > std.i32.MAX.to_u64() || for b in batches { if b.column(c) is .Binary(x) { if x.is_large() { break true } } } else { false }
     let data: Vec<u8> = Vec.filled(total, 0)
     std.tasks.par_for_chunks_mut(mut data.slice_mut(0, total), BLOCK) { k, mut dst =>
         for s in stretches(byte_starts, k * BLOCK, k * BLOCK + dst.len()) {
@@ -417,11 +428,11 @@ priv fn concat_flat(batches: [arrow.RecordBatch], c: u64, rows: u64) -> arrow.Ar
                 for s in stretches(starts, k * CHUNK, chunk_end(k, rows)) {
                     if batches[s.part].column(c) is .Binary(y) {
                         let at = s.at - k * CHUNK
-                        shift_ends(bytes_column(y), s.from, s.len, data_span(y).0, byte_starts[s.part], mut dst[at * w..(at + s.len) * w])
+                        shift_ends(bytes_column(y), s.from, s.len, data_span(y).0, byte_starts[s.part], large, mut dst[at * w..(at + s.len) * w])
                     }
                 }
             }
-            .Binary(arrow.BinaryArray.from_parts(binary_kind(x), buffer_of(move ends), buffer_of(move data), move valid, 0, rows)?)
+            .Binary(arrow.BinaryArray.from_parts(kind_for(x, if large { std.u64.MAX } else { 0 }), buffer_of(move ends), buffer_of(move data), move valid, 0, rows)?)
         }
         _ => fail arrow.Error.TypeMismatch,
     }
@@ -501,7 +512,7 @@ priv fn concat_arrays(parts: [arrow.Array], rows: u64, name: str) -> arrow.Array
             for a in parts {
                 if a is .Binary(x) {
                     let (from, to) = data_span(x)
-                    shift_ends(bytes_column(x), 0, x.len(), from, data.len(), mut ends.slice_mut(at * width, (at + x.len()) * width))
+                    shift_ends(bytes_column(x), 0, x.len(), from, data.len(), first.is_large(), mut ends.slice_mut(at * width, (at + x.len()) * width))
                     data.push_bytes(x.data_bytes()[from..to])
                     at += x.len()
                 }
@@ -552,8 +563,8 @@ priv fn data_span(x: arrow.BinaryArray) -> (u64, u64) {
 /// Write the end offsets of `n` values after the first `skip`, moved from starting at `from` to
 /// starting at `to`.
 @overflow(wrap)
-priv fn shift_ends(col: BytesColumn, skip: u64, n: u64, from: u64, to: u64, mut dst: [u8]) {
-    if col.large {
+priv fn shift_ends(col: BytesColumn, skip: u64, n: u64, from: u64, to: u64, large: bool, mut dst: [u8]) {
+    if large {
         for i in 0..n { std.bytes.store_u64_le_slice(mut dst, i * 8, bounds_of(col, skip + i).1 - from + to) }
     } else {
         for i in 0..n { std.bytes.store_u32_le_slice(mut dst, i * 4, (bounds_of(col, skip + i).1 - from + to).to_u32()) }

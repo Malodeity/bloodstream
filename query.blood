@@ -66,13 +66,19 @@ pub fn query(file: [u8], q: Query) -> arrow.RecordBatch needs { parquet.Fast, st
     let empty = arrow.RecordBatch.new_empty(schema.project(wanted)?)?
     if groups.len() == 0 { return after_filter(empty, q)? }
     // Every row group goes through as many steps as it can on its own, while it's still in cache.
-    // Joining that way hashes the right side each time, which only pays while it's small.
-    let small = for j in q.joins { if j.batch.num_rows() > rows / groups.len() { break false } } else { true }
+    let small = for j in q.joins { if !joins_well(j, rows / groups.len()) { break false } } else { true }
     let plan: Option<PiecePlan> = if small && groups.len() > 1 { .Some(plan_pieces(empty, q)?) } else { .None }
     let source = Source { file, meta, schema, check, coded: columns_to_code(q, schema) }
     if simple && groups.len() > 1 && q.sort.len() > 0 {
         if q.limit is .Some(k) {
             if k < rows / groups.len() { return after_group(top_rows(source, groups, wanted, q, k)?, Query { select: q.select.clone() })? }
+        }
+    }
+    if plan is .Some(p) {
+        if q.joins.len() == 0 {
+            if table_keys(source, groups, wanted, p) is .Some(parts) {
+                if group_by_spans(source, groups, wanted, p, parts, q.aggs)? is .Some(b) { return after_group(b, q)? }
+            }
         }
     }
     if source.check is .None && q.limit is .None && groups.len() > 1 {
@@ -149,6 +155,8 @@ priv struct PiecePlan {
     /// The right sides of the joins, with strings to group by as codes, and what those stand for.
     priv rights: Vec<arrow.RecordBatch>,
     priv right_names: Vec<Vec<Option<arrow.Array>>>,
+    /// The right sides' lookup tables, for those joins that can have one.
+    priv tables: Vec<Option<NumberTable>>,
 }
 
 /// What's left of a row group.
@@ -162,7 +170,7 @@ priv enum Share {
 
 /// Work out the plan from a batch without rows, which also finds any mistake in the query.
 priv fn plan_pieces(empty: arrow.RecordBatch, q: Query) -> PiecePlan needs { std.tasks.Tasks } fails { Error, arrow.Error } {
-    let out = PiecePlan { grouped: q.group.len() > 0 || q.aggs.len() > 0, keep: q.group.clone(), key_at: [], plans: [], outputs: [], rights: [], right_names: [] }
+    let out = PiecePlan { grouped: q.group.len() > 0 || q.aggs.len() > 0, keep: q.group.clone(), key_at: [], plans: [], outputs: [], rights: [], right_names: [], tables: [] }
     if q.joins.len() == 0 {
         if out.grouped { plan_groups(empty, q, mut out)? }
         return out
@@ -177,6 +185,7 @@ priv fn plan_pieces(empty: arrow.RecordBatch, q: Query) -> PiecePlan needs { std
     }
     for j in q.joins { for name in j.left_on { out.keep.push(name.clone()) } }
     for j in q.joins {
+        out.tables.push(ready_table(j.batch, j.right_on)?)
         let cols: Vec<arrow.Array> = []
         let names: Vec<Option<arrow.Array>> = []
         for i in 0..j.batch.num_columns() {
@@ -197,6 +206,21 @@ priv fn plan_pieces(empty: arrow.RecordBatch, q: Query) -> PiecePlan needs { std
         out.right_names.push(move names)
     }
     out
+}
+
+priv fn ready_table(right: arrow.RecordBatch, on: [str]) -> Option<NumberTable> needs { std.tasks.Tasks } fails { Error } {
+    if on.len() != 1 { return .None }
+    number_table(right.column(column_index(right, on[0])?))
+}
+
+/// Whether to join piece by piece. Without a table for it, each piece has to go through the whole right side,
+/// which only pays while that's small.
+priv fn joins_well(j: With, piece: u64) -> bool {
+    if j.batch.num_rows() <= piece { return true }
+    if j.right_on.len() != 1 { return false }
+    let at: Option<u64> = try column_index(j.batch, j.right_on[0])
+    let a = j.batch.column(at ?? { return false })
+    a is .Primitive(_) && !has_byte_form(a)
 }
 
 priv fn plan_groups(b: arrow.RecordBatch, q: Query, mut p: PiecePlan) fails { Error } {
@@ -327,7 +351,7 @@ priv fn read_share(
     for i in 0..q.joins.len() {
         let j: With = q.joins[i]
         let keep: Option<Vec<str>> = if p.grouped || q.select.len() > 0 && q.having is .None { .Some(p.keep.clone()) } else { .None }
-        m.batch = join_for(m.batch, p.rights[i], j.left_on, j.right_on, j.kind, keep)?
+        m.batch = join_for(m.batch, p.rights[i], j.left_on, j.right_on, j.kind, keep, p.tables[i])?
         for c in 0..p.rights[i].num_columns() {
             if !j.right_on.contains(p.rights[i].schema().fields[c].name) { m.names.push(p.right_names[i][c].clone()) }
         }

@@ -11,7 +11,8 @@ pub enum JoinKind {
 
 /// Join two batches where the `left_on` columns equal the `right_on` columns, pairwise.
 ///
-/// Key columns must have the same types. Null keys never match. The result has every left column,
+/// Key columns must have the same types, but whole numbers may differ in size, and so may floats and
+/// times in how their time zone is called. Null keys never match. The result has every left column,
 /// then the right columns that aren't keys; a right column whose name is taken gets `_right` added.
 /// Rows follow the left batch's order, and matches for one left row follow the right batch's order.
 /// Put the smaller batch on the right: it's the side that gets hashed.
@@ -21,25 +22,33 @@ pub fn join(
     left_on: [str],
     right_on: [str],
     kind: JoinKind,
-) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } { join_for(left, right, left_on, right_on, kind, .None)? }
+) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } { join_for(left, right, left_on, right_on, kind, .None, .None)? }
 
-/// [[join]], but columns not in `keep` come out as `Null` ones.
+/// [[join]], but columns not in `keep` come out as `Null` ones. `ready` is [[number_table]] for the right side,
+/// if there's only one key.
 priv fn join_for(
-    left: arrow.RecordBatch, right: arrow.RecordBatch, left_on: [str], right_on: [str], kind: JoinKind, keep: Option<Vec<str>>,
+    left: arrow.RecordBatch, right: arrow.RecordBatch, left_on: [str], right_on: [str], kind: JoinKind, keep: Option<Vec<str>>, ready: Option<NumberTable>,
 ) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     if left_on.len() == 0 || left_on.len() != right_on.len() { fail Error.KeyMismatch }
     if left.num_rows() >= NO_CODE.to_u64() || right.num_rows() >= NO_CODE.to_u64() { fail arrow.Error.SizeLimit }
     let right_keys: Vec<u64> = []
     let keys = JoinCodes { left: [], right: [], count: 0, unique: false }
+    let found: Option<Matches> = .None
     for i in 0..left_on.len() {
         let l = column_index(left, left_on[i])?
         let r = column_index(right, right_on[i])?
-        if left.column(l).data_type() != right.column(r).data_type() { fail Error.KeyMismatch }
+        if !can_match(left.column(l).data_type(), right.column(r).data_type()) { fail Error.KeyMismatch }
         right_keys.push(r)
+        if ready is .Some(t) {
+            if left_on.len() == 1 { if ordinals(left.column(l)) is .Some(tags) {
+                found = .Some(match_rows(look_up_all(t, tags, valid_flags(left.column(l))), t.lists, kind))
+                break
+            } }
+        }
         let next = join_column(left.column(l), right.column(r), left_on[i])?
         keys = if i == 0 { move next } else { join_pair(keys, next) }
     }
-    let m = match_rows(keys, kind)
+    let m = found ?? match_rows(keys.left, if keys.unique { .None } else { .Some(row_lists(keys.right, keys.count)) }, kind)
 
     let fields: Vec<arrow.Field> = []
     let cols: Vec<arrow.Array> = []
@@ -65,6 +74,22 @@ priv fn join_for(
         fields.push(move f)
     }
     with_columns(arrow.Schema.new(move fields), move cols, n)?
+}
+
+/// Whether keys of these types are numbered alike by [[join_column]].
+priv fn can_match(l: arrow.DataType, r: arrow.DataType) -> bool {
+    if l == r { return true }
+    match l {
+        .Int8 | .Int16 | .Int32 | .Int64 => r is .Int8 | .Int16 | .Int32 | .Int64,
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 => r is .UInt8 | .UInt16 | .UInt32 | .UInt64,
+        .Float32 | .Float64 => r is .Float32 | .Float64,
+        .Utf8 | .LargeUtf8 => r is .Utf8 | .LargeUtf8,
+        .Binary | .LargeBinary => r is .Binary | .LargeBinary,
+        // With a zone, all count from the same moment.
+        .Timestamp { unit, timezone: .Some(_) } => if r is .Timestamp { unit: other, timezone: .Some(_) } { unit == other } else { false },
+        .Decimal128 { scale, .. } => if r is .Decimal128 { scale: other, .. } { scale == other && is_narrow_decimal(l) == is_narrow_decimal(r) } else { false },
+        _ => false,
+    }
 }
 
 priv fn joined_left(
@@ -98,12 +123,36 @@ priv struct Matches {
     priv in_order: bool,
 }
 
-/// Pair up rows with equal codes, in left order and then right order.
+/// The rows with each code: those with code `c` are `rows[start[c]..start[c + 1]]`.
+priv struct RowLists {
+    priv start: Vec<u64>,
+    priv rows: Vec<u64>,
+    /// Whether no code has more than one row.
+    priv single: bool,
+}
+
 @overflow(wrap)
-priv fn match_rows(keys: JoinCodes, kind: JoinKind) -> Matches needs { std.tasks.Tasks } {
-    if keys.unique {
-        let codes: [u32] = keys.left
-        let n = codes.len()
+priv fn row_lists(codes: [u32], count: u64) -> RowLists {
+    let start: Vec<u64> = Vec.filled(count + 2, 0)
+    for c in codes { if c != NO_CODE { start[c.to_u64() + 2] += 1 } }
+    for c in 2..start.len() { start[c] += start[c - 1] }
+    let rows: Vec<u64> = Vec.filled(start[count + 1], 0)
+    for r in 0..codes.len() {
+        let c = codes[r]
+        if c == NO_CODE { continue }
+        let slot = start[c.to_u64() + 1]
+        rows[slot] = r
+        start[c.to_u64() + 1] = slot + 1
+    }
+    let single = for c in 0..count { if start[c + 1] - start[c] > 1 { break false } } else { true }
+    RowLists { start: move start, rows: move rows, single }
+}
+
+/// Pair up rows with equal codes, in left order and then right order. Without `lists`, codes are simply
+/// right row numbers.
+priv fn match_rows(codes: [u32], lists: Option<RowLists>, kind: JoinKind) -> Matches needs { std.tasks.Tasks } {
+    let n = codes.len()
+    let .Some(l) = lists else {
         let missing = kind is .Inner && for c in codes { if c == NO_CODE { break true } } else { false }
         if !missing {
             let right: Vec<u64> = Vec.filled(n, 0)
@@ -114,36 +163,20 @@ priv fn match_rows(keys: JoinCodes, kind: JoinKind) -> Matches needs { std.tasks
         }
         return lay_out(std.tasks.par_map_dynamic(chunks(n), 1) { k => match_unique(codes, k * CHUNK, chunk_end(k, n)) })
     }
-    // Right rows sorted by code: those with code `c` are `rows[start[c]..start[c + 1]]`.
-    let start: Vec<u64> = Vec.filled(keys.count + 2, 0)
-    for c in keys.right { if c != NO_CODE { start[c.to_u64() + 2] += 1 } }
-    for c in 2..start.len() { start[c] += start[c - 1] }
-    let rows: Vec<u64> = Vec.filled(start[keys.count + 1], 0)
-    for r in 0..keys.right.len() {
-        let c = keys.right[r]
-        if c == NO_CODE { continue }
-        let slot = start[c.to_u64() + 1]
-        rows[slot] = r
-        start[c.to_u64() + 1] = slot + 1
-    }
-
-    let codes: [u32] = keys.left
-    let n = codes.len()
     // With unique right keys, a left row has at most one match.
-    let unique = for c in 0..keys.count { if start[c + 1] - start[c] > 1 { break false } } else { true }
-    if unique {
+    if l.single {
         let right: Vec<u64> = Vec.filled(n, NO_ROW)
         std.tasks.par_for_chunks_mut(mut right.slice_mut(0, n), CHUNK) { k, mut dst =>
             for i in 0..dst.len() {
                 let c = codes[k * CHUNK + i].to_u64()
-                if c != NO_CODE.to_u64() && start[c + 1] > start[c] { dst[i] = rows[start[c]] }
+                if c != NO_CODE.to_u64() && l.start[c + 1] > l.start[c] { dst[i] = l.rows[l.start[c]] }
             }
         }
         if kind is .Left || !has_no_row(right) {
             return Matches { left: [], right: move right, in_order: true }
         }
     }
-    lay_out(std.tasks.par_map_dynamic(chunks(n), 1) { k => match_run(codes, k * CHUNK, chunk_end(k, n), start, rows, kind) })
+    lay_out(std.tasks.par_map_dynamic(chunks(n), 1) { k => match_run(codes, k * CHUNK, chunk_end(k, n), l.start, l.rows, kind) })
 }
 
 @inline(always)

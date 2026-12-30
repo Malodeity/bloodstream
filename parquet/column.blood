@@ -27,6 +27,8 @@ pub fn read_metadata(file: [u8]) -> FileMetaData fails { Error } {
     let footer_len = parse_footer_len(file[file_len - 8..file_len], file_len)?
     let start = file_len - 8 - footer_len
     let meta = parse_file_metadata(file[start..start + footer_len])?
+    // More than any reader can take, and enough to make sums of them overflow.
+    for g in meta.row_groups { if g.num_rows.to_u64() > MAX_RG_ROWS { fail .SizeLimit } }
     if for l in meta.leaves { if l.logical is .Timestamp { utc: true, .. } { break true } } else { false } { name_zones(mut meta) }
     meta
 }
@@ -535,10 +537,15 @@ priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64, coded: bool
     let valid: Vec<u8> = []
     let values: Vec<u8> = []
     // A corrupt file can claim any number of rows, so reserve no more than its size makes likely.
-    values.reserve_u8(std.num.min(entries * width, clen * 64))
+    // Texts take about what the writer says, or more if it used a dictionary.
+    let hint = if pt == .ByteArray && !coded { std.num.max(cm.total_uncompressed_size, 0).to_u64() } else { entries * (if coded { 4 } else { width }) }
+    values.reserve_u8(std.num.min(hint, clen * 64))
     let offsets: Vec<u8> = []
     let bools = arrow.BitmapBuilder.new()
-    if pt == .ByteArray { offsets.push_u32_le(0) }
+    if pt == .ByteArray {
+        if !coded { offsets.reserve_u8(std.num.min(entries + 1, clen * 16) * 4) }
+        offsets.push_u32_le(0)
+    }
 
     // Entries read, and the rows they make. These only differ inside lists.
     let read: u64 = 0

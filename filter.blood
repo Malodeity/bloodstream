@@ -6,8 +6,8 @@ pub enum Op { Eq, Ne, Lt, Le, Gt, Ge }
 
 /// A constant to compare a column with.
 ///
-/// Dates and timestamps take `Text`, as `2026-01-31` or RFC 3339 (`2026-01-31T09:30:00Z`), or an
-/// `Int` in the column's own unit. Decimals take any number, or `Text` such as `12.50`.
+/// Dates and timestamps take `Text`, as `2026-01-31` or RFC 3339 (`2026-01-31T09:30:00Z`), times of day
+/// as `09:30` or `09:30:00.5`, or an `Int` in the column's own unit. Decimals take any number, or `Text` such as `12.50`.
 @derive(Eq, Show)
 pub enum Value {
     Int(i64),
@@ -145,7 +145,17 @@ priv fn spot_of(dt: arrow.DataType, v: Value) -> Option<Spot> {
         },
         .Date32 => time_spot(v, 86_400, 1),
         .Timestamp { unit, .. } => time_spot(v, 1, per_second(unit)),
-        .Time32 { .. } | .Time64 { .. } => match v { .Int(x) => .Some(.At(x.to_u64() ^ SIGN)), _ => .None },
+        .Time32 { unit } | .Time64 { unit } => match v {
+            .Int(x) => .Some(.At(x.to_u64() ^ SIGN)),
+            .Text(s) => {
+                let micros = parse_clock(s)?
+                let parts = per_second(unit)
+                let (seconds, rest) = (micros / 1_000_000, micros % 1_000_000)
+                let ord = (seconds * parts + rest * parts / 1_000_000).to_u64() ^ SIGN
+                .Some(if rest * parts % 1_000_000 == 0 { .At(ord) } else { .After(ord) })
+            }
+            _ => .None,
+        },
         _ => .None,
     }
 }

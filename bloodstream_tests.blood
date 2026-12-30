@@ -478,6 +478,80 @@ test "text files bigger than memory answer the same in one step" {
     }
 }
 
+/// One column `k` of numbers, given as the bytes they're stored in.
+priv fn keys_of(dt: arrow.DataType, bytes: [u8]) -> arrow.RecordBatch fails { arrow.Error } {
+    let n = bytes.len() / (dt.primitive_byte_width() ?? 1)
+    let a: arrow.Array = .Primitive(arrow.PrimitiveArray.from_parts(dt.clone(), buffer_of(bytes.to_vec()), arrow.NullBuffer.none(n), 0, n)?)
+    arrow.RecordBatch.new(arrow.Schema.new([arrow.Field.new("k", dt.clone(), false)]), [move a])?
+}
+
+test "keys match whatever their size or time zone's name" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let wide = keys_of(.Int64, [3, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0])?
+        let paris = keys_of(.Timestamp { unit: .Second, timezone: .Some("Europe/Paris") }, [3, 0, 0, 0, 0, 0, 0, 0])?
+        let tokyo = keys_of(.Timestamp { unit: .Second, timezone: .Some("Asia/Tokyo") }, [3, 0, 0, 0, 0, 0, 0, 0])?
+        let nowhere = keys_of(.Timestamp { unit: .Second, timezone: .None }, [3, 0, 0, 0, 0, 0, 0, 0])?
+        assert join(wide, keys_of(.Int8, [3, 4])?, ["k"], ["k"], .Inner)?.num_rows() == 1
+        assert join(paris, tokyo, ["k"], ["k"], .Inner)?.num_rows() == 1
+        let refused: Option<arrow.RecordBatch> = try join(paris, nowhere, ["k"], ["k"], .Inner)
+        assert refused is .None
+    }
+}
+
+test "times of day can be filtered by text" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let b = concat(read_csv("t\n08:29:59.9\n08:30:00\n17:00:00\n")?)?
+        assert filter_batch(b, when("t", .Ge, .Text("08:30")))?.num_rows() == 2
+        assert filter_batch(b, when("t", .Lt, .Text("08:30:00")))?.num_rows() == 1
+    }
+}
+
+test "a footer that claims absurd sizes fails, and doesn't trap" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let file = many_rows()?
+        let meta = parquet.read_metadata(file)?
+        let schema = schema_of(meta)?
+        for g in 0..meta.row_groups.len() { meta.row_groups[g].num_rows = 2_147_483_647 }
+        let got: Option<arrow.RecordBatch> = try read_all(file, meta, schema, numbers(meta.row_groups.len()), numbers(meta.columns.len()))
+        assert got is .None
+        for g in 0..meta.row_groups.len() { for c in 0..meta.row_groups[g].columns.len() {
+            if meta.row_groups[g].columns[c].meta_data is .Some(m) {
+                meta.row_groups[g].columns[c].meta_data = .Some(parquet.ColumnMetaData { num_values: std.i64.MAX, total_uncompressed_size: std.i64.MAX, ..m.clone() })
+            }
+        } }
+        assert column_size(meta.row_groups[0], meta, 0) < 1 << 40
+    }
+}
+
+test "grouping in spans gives what grouping it all does" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let lines: Vec<u8> = []
+        lines.push_bytes("t,k,v\n")
+        // Texts and numbers show up in another order in every row group, and some are missing.
+        for i in 0..40_000 {
+            let t = if i % 11 == 0 { "" } else { "n${(i / 1000 + i) % 37}" }
+            let k = if i % 13 == 0 { "" } else { "${(i * 7) % 20 + 100}" }
+            lines.push_bytes("${t},${k},${i % 100}.5\n")
+        }
+        let all = concat(read_csv(lines)?)?
+        let file = write_parquet(all, WriteOptions { row_group_rows: 5_000 })?
+        let q = Query { group: ["t", "k"], aggs: [Agg { op: .Sum, column: "v", name: "x" }, Agg { op: .Max, column: "v", name: "m" }, Agg { op: .CountRows, name: "n" }] }
+        let want = write_csv(group_by(all, q.group, q.aggs)?)?
+        assert write_csv(query(file, q)?)? == want
+
+        // It must have gone that way, and give up on a footer that isn't right.
+        let meta = parquet.read_metadata(file)?
+        let schema = schema_of(meta)?
+        let source = Source { file, meta, schema, check: .None, coded: [0] }
+        let plan = plan_pieces(all.slice(0, 0)?, q)?
+        let groups = numbers(8)
+        let parts = table_keys(source, groups, [0, 1, 2], plan) ?? { fail Error.KeyMismatch }
+        assert group_by_spans(source, groups, [0, 1, 2], plan, parts, q.aggs)? is .Some(_)
+        parts[1].size = 5
+        assert group_by_spans(source, groups, [0, 1, 2], plan, parts, q.aggs)? is .None
+    }
+}
+
 test "ranges of rows to read merge, overlap and leave gaps" {
     assert common_ranges([(0, 10), (20, 30)], [(5, 25)]) == [(5, 10), (20, 25)]
     assert common_ranges([(0, 10)], [(10, 20)]).len() == 0

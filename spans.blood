@@ -1,0 +1,258 @@
+/// Grouping a file by keys with few possible values, without ever holding much of it.
+namespace bloodstream
+
+/// Where each key goes in a lookup table with a place for every possible combination, going by the
+/// smallest and largest values in the file's footer. `None` if there are too many for that.
+priv fn table_keys(src: Source, groups: [u64], wanted: [u64], p: PiecePlan) -> Option<Vec<KeyPart>> {
+    if p.key_at.len() == 0 { return .None }
+    // The best string is known by its row, and rows don't stay.
+    for plan in p.plans { if plan.method is .BestBytes { .. } { return .None } }
+    let rows: u64 = 0
+    for g in groups { rows += src.meta.row_groups[g].num_rows.to_u64() }
+    let out: Vec<KeyPart> = []
+    let room: u64 = 1
+    for k in p.key_at {
+        let at = wanted[k]
+        let dt = src.schema.fields[at].data_type.clone()
+        if dt is .Utf8 | .Binary {
+            // Texts are numbered along the way. How many there are is a guess, going by the first row group.
+            if !src.coded.contains(at) { return .None }
+            let first: Option<Option<parquet.Coded>> = try parquet.read_coded(src.file, src.meta, groups[0], at, [])
+            let size = ((first?)?).names.len() * 2 + 64
+            room *= size
+            if room > 1 << 20 || room * 8 > rows { return .None }
+            out.push(KeyPart { lo: 0, size, codes: [] })
+            continue
+        }
+        if !(dt is .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date32 | .Timestamp { .. }) { return .None }
+        let (lo, hi) = (std.u64.MAX, 0u64)
+        for g in groups {
+            let (least, most) = byte_range(src.meta.row_groups[g], src.meta, at)?
+            lo = std.num.min(lo, stat_ordinal(dt, least)?)
+            hi = std.num.max(hi, stat_ordinal(dt, most)?)
+        }
+        if lo > hi { return .None }
+        let part = part_for((lo, hi))?
+        if part.size > 1 << 20 { return .None }
+        room *= part.size
+        if room > 1 << 20 || room * 8 > rows { return .None }
+        out.push(move part)
+    }
+    .Some(move out)
+}
+
+/// The totals of one span of row groups: a tag for each group, and its totals.
+priv struct Tally {
+    priv tags: Vec<u64>,
+    priv states: Vec<State>,
+    /// For each key, the texts that its numbers stand for, if it's one.
+    priv texts: Vec<Numbered>,
+}
+
+/// Different texts, numbered from 0.
+priv struct Numbered {
+    priv list: Vec<Vec<u8>>,
+    priv by_hash: Map<u64, u32>,
+}
+
+/// The number of a text, which may be new. `None` in the odd case that two have the same hash.
+priv fn text_number(mut t: Numbered, text: [u8]) -> Option<u32> {
+    let h = std.hash.wyhash(text, 7)
+    let known: Option<u32> = try t.by_hash.get(h)
+    if known is .Some(k) {
+        let own: [u8] = t.list[k.to_u64()]
+        return if own == text { .Some(k) } else { .None }
+    }
+    let k = t.list.len().to_u32()
+    t.by_hash.insert(h, k)
+    t.list.push(text.to_vec())
+    .Some(k)
+}
+
+/// Group the whole file by [[table_keys]]. `None` if a value isn't where the footer says.
+///
+/// Every span of row groups adds to a table of its own, so there's only a row group for each core in
+/// memory. How many spans there are only depends on the file, so sums of floats do too.
+priv fn group_by_spans(
+    src: Source, groups: [u64], wanted: [u64], p: PiecePlan, parts: [KeyPart], aggs: [Agg],
+) -> Option<arrow.RecordBatch> needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+    let rows: u64 = 0
+    for g in groups { rows += src.meta.row_groups[g].num_rows.to_u64() }
+    let room: u64 = 1
+    for k in parts { room *= k.size }
+    let count = std.num.min(std.num.max(rows / (room * 4), 1), std.num.min(groups.len(), 64))
+    let done = std.tasks.par_map_dynamic(numbers(count), 1) { s =>
+        let t: Option<Option<Tally>> = try total_span(src, groups[groups.len() * s / count..groups.len() * (s + 1) / count], wanted, p, parts, room)
+        t
+    }
+    let tallies: Vec<Tally> = []
+    for d in move done {
+        let s = tallies.len()
+        // A task can't pass on several kinds of error, so a failed span runs again here to raise its own.
+        let t = d ?? total_span(src, groups[groups.len() * s / count..groups.len() * (s + 1) / count], wanted, p, parts, room)?
+        tallies.push(t ?? { return .None })
+    }
+    // Spans come in file order, so groups are in the order they first appear.
+    let table: Vec<u32> = Vec.filled(room, NO_CODE)
+    let tags: Vec<u64> = []
+    let maps: Vec<Vec<u32>> = []
+    let texts = no_texts(parts.len())
+    for t in tallies {
+        let own = t.tags.clone()
+        for k in 0..parts.len() { if t.texts[k].list.len() > 0 {
+            // Every span numbered its texts by itself.
+            let to: Vec<u64> = [0]
+            for x in t.texts[k].list { to.push(text_number(mut texts[k], x)?.to_u64() + 1) }
+            if texts[k].list.len() >= parts[k].size { return .None }
+            let after = places_after(parts, k)
+            for i in 0..own.len() {
+                let v = own[i] / after % parts[k].size
+                own[i] = own[i] - v * after + to[v] * after
+            }
+        } }
+        maps.push(number_tags(own, mut table, mut tags))
+    }
+    let nothing = arrow.RecordBatch.new_empty(arrow.Schema.new([]))?
+    let states = std.tasks.par_map_dynamic(numbers(p.plans.len()), 1) { i =>
+        let total = empty_state(p.plans[i], tags.len())
+        for k in 0..tallies.len() { merge(nothing, p.plans[i], mut total, tallies[k].states[i], maps[k]) }
+        total
+    }
+    // The keys come back out of their tags. For the rest of the columns, only the type matters now.
+    let cols: Vec<arrow.Array> = []
+    let gaps: Vec<u64> = Vec.filled(tags.len(), NO_ROW)
+    for i in 0..wanted.len() {
+        let dt = src.schema.fields[wanted[i]].data_type.clone()
+        let key: Option<u64> = for k in 0..p.key_at.len() { if p.key_at[k] == i { break .Some(k) } } else { .None }
+        cols.push(if key is .Some(k) { if dt is .Utf8 | .Binary { untag_texts(tags, parts, k, texts[k].list, dt)? } else { untag(tags, parts, k, dt)? } } else { gather(arrow.Array.new_empty(dt)?, gaps, true)? })
+    }
+    let b = with_columns(src.schema.project(wanted)?, move cols, tags.len())?
+    let g = Grouped { groups: tags.len(), first_row: numbers(tags.len()), states: move states }
+    .Some(finish_groups(b, p.key_at, aggs, p.plans, p.outputs, g)?)
+}
+
+/// The number of each tag, giving out new ones to those that `table` doesn't have.
+priv fn number_tags(tags: [u64], mut table: Vec<u32>, mut seen: Vec<u64>) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.filled(tags.len(), 0)
+    let dst: [u32] = ids.slice_mut(0, tags.len())
+    let n = table.len()
+    let slots: [u32] = table.slice_mut(0, n)
+    for i in 0..tags.len() {
+        let c = slots[tags[i]]
+        if c == NO_CODE {
+            c = seen.len().to_u32()
+            slots[tags[i]] = c
+            seen.push(tags[i])
+        }
+        dst[i] = c
+    }
+    ids
+}
+
+priv fn total_span(
+    src: Source, groups: [u64], wanted: [u64], p: PiecePlan, parts: [KeyPart], room: u64,
+) -> Option<Tally> needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+    let table: Vec<u32> = Vec.filled(room, NO_CODE)
+    let out = Tally { tags: [], states: [], texts: no_texts(parts.len()) }
+    for plan in p.plans { out.states.push(empty_state(plan, 0)) }
+    let used = columns_needed(p.key_at, p.plans)
+    for g in groups {
+        let Matched { batch: whole, names, .. } = read_matching(src, g, wanted, false)?
+        let b = with_byte_forms(whole, used)? ?? move whole
+        let n = b.num_rows()
+        if n == 0 { continue }
+        let own_parts: Vec<KeyPart> = []
+        for i in 0..parts.len() {
+            let codes: Vec<u32> = []
+            if src.schema.fields[wanted[p.key_at[i]]].data_type is .Utf8 | .Binary {
+                codes = number_codes(b.column(p.key_at[i]), names[p.key_at[i]], mut out.texts[i]) ?? { return .None }
+                if out.texts[i].list.len() >= parts[i].size { return .None }
+            }
+            own_parts.push(KeyPart { lo: parts[i].lo, size: parts[i].size, codes: move codes })
+        }
+        for k in chunks(n) {
+            let (from, to) = (k * CHUNK, chunk_end(k, n))
+            for i in 0..parts.len() {
+                if own_parts[i].codes.len() > 0 { continue }
+                let (lo, hi) = ordinal_range(b.column(p.key_at[i]), from, to)
+                if b.column(p.key_at[i]).null_count() < n && (lo < parts[i].lo || hi > parts[i].lo + parts[i].size - 2) { return .None }
+            }
+            let ids = number_tags(pack(b, p.key_at, own_parts, 0, from, to), mut table, mut out.tags)
+            let own = total_up(b, p.plans, ids, [], from, out.tags.len(), [])
+            let same: Vec<u32> = Vec.with_capacity(out.tags.len())
+            for c in 0..out.tags.len() { same.push(c.to_u32()) }
+            for i in 0..p.plans.len() {
+                let more = empty_state(p.plans[i], out.tags.len() - out.states[i].a.len())
+                out.states[i].a.append_move(move more.a)
+                out.states[i].b.append_move(move more.b)
+                merge(b, p.plans[i], mut out.states[i], own[i], same)
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn no_texts(n: u64) -> Vec<Numbered> {
+    let out: Vec<Numbered> = []
+    for _ in 0..n { out.push(Numbered { list: [], by_hash: Map.new() }) }
+    out
+}
+
+/// What goes in the tag for each row of a column of codes: the number of its text plus one, or 0 for null.
+priv fn number_codes(a: arrow.Array, names: Option<arrow.Array>, mut texts: Numbered) -> Option<Vec<u32>> {
+    let .Primitive(x) = a else { return .None }
+    let .Binary(list) = names? else { return .None }
+    let col = bytes_column(list)
+    let to: Vec<u32> = []
+    for i in 0..list.len() { to.push(text_number(mut texts, bytes_of(col, i))? + 1) }
+    let n = x.len()
+    let out: Vec<u32> = Vec.filled(n, 0)
+    let dst: [u32] = out.slice_mut(0, n)
+    let src = x.raw_values()
+    if x.null_count() == 0 { for i in 0..n { dst[i] = to[std.bytes.load_u32_le(src, i * 4).to_u64()] } }
+    else {
+        let ok = valid_rows(a, [], 0, n)
+        for i in 0..n { if ok[i] { dst[i] = to[std.bytes.load_u32_le(src, i * 4).to_u64()] } }
+    }
+    .Some(move out)
+}
+
+priv fn places_after(parts: [KeyPart], k: u64) -> u64 {
+    let after: u64 = 1
+    for p in parts[k + 1..parts.len()] { after *= p.size }
+    after
+}
+
+/// [[untag]] for texts.
+priv fn untag_texts(tags: [u64], parts: [KeyPart], k: u64, texts: [Vec<u8>], dt: arrow.DataType) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let ends: Vec<u64> = []
+    let data: Vec<u8> = []
+    for t in texts {
+        data.push_bytes(t)
+        ends.push(data.len())
+    }
+    let list: arrow.Array = .Binary(arrow.BinaryArray.from_parts(
+        if dt is .Utf8 { .Utf8 } else { .Binary }, buffer_of(offsets_from(ends, false)), buffer_of(move data), arrow.NullBuffer.none(texts.len()), 0, texts.len(),
+    )?)
+    let rows: Vec<u64> = Vec.with_capacity(tags.len())
+    let after = places_after(parts, k)
+    for t in tags {
+        let v = t / after % parts[k].size
+        rows.push(if v == 0 { NO_ROW } else { v - 1 })
+    }
+    gather(list, rows, true)?
+}
+
+/// Key number `k` of every tag, as a column.
+@overflow(wrap)
+priv fn untag(tags: [u64], parts: [KeyPart], k: u64, dt: arrow.DataType) -> arrow.Array needs { std.tasks.Tasks } fails { arrow.Error } {
+    let after = places_after(parts, k)
+    let bits: Vec<u64> = Vec.with_capacity(tags.len())
+    let there: Vec<u64> = Vec.with_capacity(tags.len())
+    for t in tags {
+        let v = t / after % parts[k].size
+        there.push(v)
+        bits.push(if v == 0 { 0 } else { value_bits(dt, v - 1 + parts[k].lo) })
+    }
+    column_of(dt.clone(), bits, there)?
+}
