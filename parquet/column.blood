@@ -290,31 +290,50 @@ priv struct LeafData {
     priv reps: Vec<u8>,
     /// The dictionary, if `values` holds codes.
     priv names: Option<arrow.Array> = .None,
+    /// The row that `values` starts at.
+    priv from: u64 = 0,
 }
 
 /// Decode column `col` of row group `rg` into an Arrow array.
+///
+/// `keep` lists the rows that matter, as ranges in order that don't touch. The array then goes from
+/// the first range's start to the last one's end, and pages in between without any of those rows may
+/// be skipped, with zeros for values. Empty means every row matters.
 pub fn read_column(
     file: [u8],
     meta: FileMetaData,
     rg: u64,
     col: u64,
+    keep: [(u64, u64)] = [],
 ) -> arrow.Array needs { std.tasks.Tasks } fails { Error, arrow.Error } {
     if rg >= meta.row_groups.len() { fail Error.InvalidPage }
     let c = meta.columns.get_view(col) ?? { fail Error.InvalidPage }
     let rows = meta.row_groups[rg].num_rows.to_u64()
-    if c.shape is .Leaf(i) { return read_leaf(file, meta, rg, i, false)?.values }
+    if c.shape is .Leaf(i) {
+        let d = read_leaf(file, meta, rg, i, false, keep)?
+        return crop(move d.values, d.from, keep)?
+    }
     let ids: Vec<u64> = []
     leaf_ids(c, mut ids)
     let done = std.tasks.par_map_dynamic(ids, 1) { i =>
-        let d: Option<LeafData> = try read_leaf(file, meta, rg, i, false)
+        let d: Option<LeafData> = try read_leaf(file, meta, rg, i, false, [])
         d
     }
     let leaves: Vec<LeafData> = []
     // A task can't pass on several kinds of error, so a failed leaf runs again here to raise its own.
-    for d in move done { leaves.push(d ?? read_leaf(file, meta, rg, ids[leaves.len()], false)?) }
+    for d in move done { leaves.push(d ?? read_leaf(file, meta, rg, ids[leaves.len()], false, [])?) }
     let a = assemble(meta, c, leaves, ids[0])?
     if a.len() != rows { fail Error.InvalidPage }
-    a
+    crop(move a, 0, keep)?
+}
+
+/// The rows from the first of `keep` to the last, out of an array that starts at row `from`.
+priv fn crop(move a: arrow.Array, from: u64, keep: [(u64, u64)]) -> arrow.Array fails { Error, arrow.Error } {
+    if keep.len() == 0 { return a }
+    let (lo, hi) = (keep[0].0, keep[keep.len() - 1].1)
+    if lo < from || hi - from > a.len() { fail Error.InvalidPage }
+    if lo == from && hi - lo == a.len() { return a }
+    a.into_slice(lo - from, hi - lo)?
 }
 
 /// A string column as the file's own dictionary codes, `Int32`, and the strings they stand for.
@@ -325,14 +344,14 @@ pub struct Coded {
 
 /// [[read_column]] for strings that all come from one dictionary, which is much faster to filter and
 /// group by. `None` if the column isn't stored that way, or has nothing to gain from it.
-pub fn read_coded(file: [u8], meta: FileMetaData, rg: u64, col: u64) -> Option<Coded> fails { Error, arrow.Error } {
+pub fn read_coded(file: [u8], meta: FileMetaData, rg: u64, col: u64, keep: [(u64, u64)] = []) -> Option<Coded> fails { Error, arrow.Error } {
     if rg >= meta.row_groups.len() || col >= meta.columns.len() { fail Error.InvalidPage }
     let .Leaf(i) = meta.columns[col].shape else { return .None }
     let leaf = meta.leaves.get_view(i) ?? { fail Error.InvalidPage }
     if leaf.phys_type != .ByteArray || !(arrow_type(leaf)? is .Utf8 | .Binary) { return .None }
-    let d = read_leaf(file, meta, rg, i, true)?
+    let d = read_leaf(file, meta, rg, i, true, keep)?
     let .Some(names) = d.names else { return .None }
-    .Some(Coded { codes: move d.values, names: move names })
+    .Some(Coded { codes: crop(move d.values, d.from, keep)?, names: move names })
 }
 
 /// The leaves in a column, which are always numbered in a row.
@@ -404,8 +423,9 @@ priv fn slots_of(c: Column, lead: LeafData) -> (arrow.NullBuffer, Vec<u8>) {
 }
 
 /// Decode leaf column `col` of row group `rg`. With `coded`, gives the codes of a string column and
-/// its dictionary, or no rows and no dictionary if [[read_coded]] can't use it.
-priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64, coded: bool) -> LeafData fails { Error, arrow.Error } {
+/// its dictionary, or no rows and no dictionary if [[read_coded]] can't use it. For `keep`, which
+/// only goes for columns that aren't nested, see [[read_column]].
+priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64, coded: bool, keep: [(u64, u64)]) -> LeafData fails { Error, arrow.Error } {
     let group = meta.row_groups.get_view(rg) ?? { fail Error.InvalidPage }
     let leaf = meta.leaves.get_view(col) ?? { fail Error.InvalidPage }
     if group.columns[col].file_path is .Some(_) {
@@ -443,8 +463,30 @@ priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64, coded: bool
     // Bytes to pass over at the start of `values`.
     let skip: u64 = 0
     let not_coded = LeafData { values: .Null(arrow.NullArray.new(0)), defs: [], reps: [] }
+    // The first of `keep` that isn't behind.
+    let near: u64 = 0
+    let first_read: u64 = 0
     while read < entries {
-        let (hdr, b0, b1, _) = next_data_page(mut scan, chunk, cm.codec, raw_pt, width, entries - read, mut sc)?
+        let (hdr, b0, b1, count) = next_data_page(mut scan, chunk, cm.codec, raw_pt, width, entries - read, mut sc)?
+        while near < keep.len() && keep[near].1 <= read { near += 1 }
+        if keep.len() > 0 && near == keep.len() { break }
+        if keep.len() > 0 && seen == 0 && keep[0].0 >= read + count {
+            read += count
+            first_read = read
+            continue
+        }
+        if keep.len() > 0 && (keep[near].0 >= read + count) && (!coded || (scan.dict_len ?? 0) > 0) {
+            // Nobody will look at these, so anything of the right size will do.
+            if valid.len() > 0 {
+                append_validity(PreparedPage { entries: count, num_values: count, non_null: count, all_valid: true, encoding: .Plain, val_start: 0, val_len: 0, in_page_buf: false }, [], seen, mut valid)
+            }
+            if width > 0 || coded { values.resize_u8(values.len() + count * (if coded { 4 } else { width }), 0) }
+            else if pt == .Boolean { for _ in 0..count { bools.append(false) } }
+            else { for _ in 0..count { offsets.push_u32_le(values.len().to_u32()) } }
+            read += count
+            seen += count
+            continue
+        }
         let body = chunk[b0..b1]
         let pp = prepare_data_page(hdr, body, cm.codec, leaf, mut sc)?
         read += pp.entries
@@ -517,7 +559,7 @@ priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64, coded: bool
             kind, buffer_of(move offsets), buffer_of(std.mem.take(mut sc.dict_str_data)), arrow.NullBuffer.none(count), 0, count,
         )?
         let codes = arrow.PrimitiveArray.from_parts(.Int32, buffer_of(move values), move nulls, 0, n)?
-        return LeafData { values: .Primitive(move codes), defs: [], reps: [], names: .Some(.Binary(move names)) }
+        return LeafData { values: .Primitive(move codes), defs: [], reps: [], names: .Some(.Binary(move names)), from: first_read }
     }
     let array = if dt is .Null {
         arrow.Array.Null(arrow.NullArray.new(n))
@@ -541,7 +583,7 @@ priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64, coded: bool
         }
         arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(move dt, buffer_of(move values).into_slice(skip, n * narrow)?, move nulls, 0, n)?)
     }
-    LeafData { values: move array, defs: std.mem.take(mut sc.defs), reps: std.mem.take(mut sc.reps) }
+    LeafData { values: move array, defs: std.mem.take(mut sc.defs), reps: std.mem.take(mut sc.reps), from: first_read }
 }
 
 /// Turn nanoseconds of the day and Julian day numbers into nanoseconds since 1970.

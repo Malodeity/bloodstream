@@ -338,6 +338,83 @@ priv fn may_match(t: Test, schema: arrow.Schema, meta: parquet.FileMetaData, gro
     }
 }
 
+/// The rows of a row group that may match, going by the file's page index: ranges in order that don't touch.
+priv fn rows_to_read(t: Test, file: [u8], schema: arrow.Schema, meta: parquet.FileMetaData, group: parquet.RowGroup) -> Vec<(u64, u64)> {
+    let n = group.num_rows.to_u64()
+    match t {
+        .All(ts) => {
+            let out: Vec<(u64, u64)> = [(0, n)]
+            for u in ts { out = common_ranges(out, rows_to_read(u, file, schema, meta, group)) }
+            out
+        }
+        .Any(ts) => {
+            let all: Vec<(u64, u64)> = []
+            for u in ts { all.append_copy(rows_to_read(u, file, schema, meta, group)) }
+            all.sort()
+            let out: Vec<(u64, u64)> = []
+            for r in all { add_range(mut out, r) }
+            out
+        }
+        .Numbers { at, .. } | .Decimals { at, .. } | .Bytes { at, .. } | .Null { at, .. } => {
+            let .Some(leaf) = leaf_of(meta, at) else { return [(0, n)] }
+            let .Some(c) = group.columns.get_view(leaf) else { return [(0, n)] }
+            let .Some(m) = c.meta_data else { return [(0, n)] }
+            let .Some(pages) = parquet.page_index(file, c, n) else { return [(0, n)] }
+            // A page is much like a row group with one column.
+            let page = parquet.RowGroup { columns: [], total_byte_size: 0, num_rows: 0, file_offset: .None, total_compressed_size: .None }
+            for _ in 0..leaf { page.columns.push(parquet.ColumnChunk { file_path: .None, file_offset: 0, meta_data: .None }) }
+            page.columns.push(parquet.ColumnChunk { file_path: .None, file_offset: 0, meta_data: .Some(m.clone()) })
+            let out: Vec<(u64, u64)> = []
+            for i in 0..pages.len() {
+                let from = pages[i].first_row
+                let to = if i + 1 < pages.len() { pages[i + 1].first_row } else { n }
+                page.num_rows = (to - from).to_i64()
+                let hit = if pages[i].empty { t is .Null { want: true, .. } } else {
+                    page.columns[leaf].meta_data = .Some(parquet.ColumnMetaData { statistics: .Some(pages[i].stats.clone()), ..m.clone() })
+                    may_match(t, schema, meta, page)
+                }
+                if hit { add_range(mut out, (from, to)) }
+            }
+            out
+        }
+    }
+}
+
+/// Add a range that starts no earlier than the others do.
+priv fn add_range(mut out: Vec<(u64, u64)>, r: (u64, u64)) {
+    if r.0 >= r.1 { return }
+    let k = out.len()
+    if k > 0 && out[k - 1].1 >= r.0 { out[k - 1].1 = std.num.max(out[k - 1].1, r.1) } else { out.push(r) }
+}
+
+priv fn common_ranges(a: [(u64, u64)], b: [(u64, u64)]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() && k < b.len() {
+        add_range(mut out, (std.num.max(a[i].0, b[k].0), std.num.min(a[i].1, b[k].1)))
+        if a[i].1 < b[k].1 { i += 1 } else { k += 1 }
+    }
+    out
+}
+
+/// Ranges that cover `rows`, which are in order, without splitting hairs.
+priv fn ranges_of(rows: [u64]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if rows.len() == 0 { return out }
+    let from = rows[0]
+    let last = from
+    for r in rows {
+        if r - last > 1000 {
+            out.push((from, last + 1))
+            from = r
+        }
+        last = r
+    }
+    out.push((from, last + 1))
+    out
+}
+
 /// Whether some value from `lo` to `hi` may be in `span`.
 priv fn overlaps(span: Span, lo: u64, hi: u64) -> bool {
     if lo > hi { return true }

@@ -1,0 +1,105 @@
+/// The page index: which rows each page of a column holds, and between which values they are.
+namespace bloodstream.parquet
+
+/// One data page, going by the file's index.
+pub struct PageInfo {
+    pub first_row: u64,
+    /// Whether it has no values at all.
+    pub empty: bool,
+    pub stats: Statistics,
+}
+
+/// The pages of leaf column `leaf`. `None` if the file has no index for it, or one that makes no
+/// sense: it's only there to save work.
+pub fn page_index(file: [u8], c: ColumnChunk, rows: u64) -> Option<Vec<PageInfo>> {
+    let (rows_at, rows_len) = c.offset_index?
+    let (values_at, values_len) = c.column_index?
+    let rows_data = index_bytes(file, rows_at, rows_len)?
+    let values_data = index_bytes(file, values_at, values_len)?
+    let some_starts: Option<Vec<i64>> = try decode_page_rows(rows_data)
+    let some_pages: Option<Vec<PageInfo>> = try decode_page_values(values_data)
+    let starts = some_starts?
+    let out = some_pages?
+    if out.len() != starts.len() || out.len() == 0 || starts[0] != 0 { return .None }
+    for i in 0..out.len() {
+        if starts[i] < 0 || starts[i].to_u64() > rows || (i > 0 && starts[i] < starts[i - 1]) { return .None }
+        out[i].first_row = starts[i].to_u64()
+    }
+    .Some(out)
+}
+
+priv fn index_bytes(file: [u8], at: i64, len: i32) -> Option<[u8]> from { file } {
+    if at < 0 || len <= 0 || at.to_u64() > file.len() || len.to_u64() > file.len() - at.to_u64() { return .None }
+    .Some(file[at.to_u64()..at.to_u64() + len.to_u64()])
+}
+
+/// The first row of every page, out of an `OffsetIndex`.
+priv fn decode_page_rows(data: [u8]) -> Vec<i64> fails { Error } {
+    let cur = ThriftCursor { pos: 0, end: data.len() }
+    let out: Vec<i64> = []
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { return out }
+        if fh.field_id != 1 || fh.wire_type != CT_LIST {
+            thrift_skip_field(data, mut cur, fh.wire_type, 1)?
+            continue
+        }
+        let (kind, count) = thrift_read_list_header(data, mut cur)?
+        if kind != CT_STRUCT { fail .InvalidThrift }
+        for _ in 0..count {
+            let row: i64 = -1
+            let last: i16 = 0
+            loop {
+                let f = thrift_read_field_header(data, mut cur, mut last)?
+                if f.wire_type == CT_STOP { break }
+                if f.field_id == 3 && f.wire_type == CT_I64 { row = thrift_read_i64(data, mut cur)? } else { thrift_skip_field(data, mut cur, f.wire_type, 2)? }
+            }
+            out.push(row)
+        }
+    }
+}
+
+/// The values of every page, out of a `ColumnIndex`.
+priv fn decode_page_values(data: [u8]) -> Vec<PageInfo> fails { Error } {
+    let cur = ThriftCursor { pos: 0, end: data.len() }
+    let empty: Vec<bool> = []
+    let least: Vec<Vec<u8>> = []
+    let most: Vec<Vec<u8>> = []
+    let nulls: Vec<i64> = []
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { break }
+        if fh.wire_type != CT_LIST || fh.field_id < 1 || fh.field_id > 5 {
+            thrift_skip_field(data, mut cur, fh.wire_type, 1)?
+            continue
+        }
+        let (kind, count) = thrift_read_list_header(data, mut cur)?
+        let fits = match fh.field_id { 1 => kind == CT_BOOL_TRUE || kind == CT_BOOL_FALSE, 5 => kind == CT_I64, _ => kind == CT_BINARY }
+        if !fits { fail .InvalidThrift }
+        for _ in 0..count {
+            match fh.field_id {
+                1 => empty.push(thrift_read_u8(data, mut cur)? == CT_BOOL_TRUE),
+                2 => least.push(thrift_read_bytes(data, mut cur)?),
+                3 => most.push(thrift_read_bytes(data, mut cur)?),
+                _ => nulls.push(thrift_read_i64(data, mut cur)?),
+            }
+        }
+    }
+    let n = empty.len()
+    if least.len() != n || most.len() != n || (nulls.len() != 0 && nulls.len() != n) { fail .InvalidThrift }
+    let out: Vec<PageInfo> = []
+    for i in 0..n {
+        let s = Statistics.empty()
+        if !empty[i] {
+            s.has_min_value = true
+            s.has_max_value = true
+            s.min_value = least[i].clone()
+            s.max_value = most[i].clone()
+        }
+        if nulls.len() > 0 { s.null_count = .Some(nulls[i]) }
+        out.push(PageInfo { first_row: 0, empty: empty[i], stats: move s })
+    }
+    out
+}

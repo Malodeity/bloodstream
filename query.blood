@@ -252,7 +252,7 @@ priv fn read_top(src: Source, group: u64, sorts: [u64], keys: [SortKey], k: u64)
 
 /// The given rows of one row group.
 priv fn read_rows(src: Source, group: u64, at: [u64], rows: [u64]) -> arrow.RecordBatch needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
-    let got = read_columns(src, group, at, true)?
+    let got = read_columns(src, group, at, true, [])?
     let cols: Vec<arrow.Array> = []
     for i in 0..at.len() { cols.push(gather_named(got.arrays[i], got.names, i, rows)?) }
     with_columns(src.schema.project(at)?, move cols, rows.len())?
@@ -351,55 +351,73 @@ priv fn read_matching(
     let n = (src.meta.row_groups.get_view(group) ?? { fail parquet.Error.InvalidPage }).num_rows.to_u64()
     let fields = src.schema.project(wanted)?
     let .Some(t) = src.check else {
-        let got = read_columns(src, group, wanted, !finished)?
+        let got = read_columns(src, group, wanted, !finished, [])?
         return Matched { batch: with_columns(fields, move got.arrays, n)?, names: move got.names }
     }
     let used: Vec<u64> = []
     test_columns(t, mut used)
-    let first = read_columns(src, group, used, true)?
+    let near = rows_to_read(t, src.file, src.schema, src.meta, src.meta.row_groups[group])
+    if near.len() == 0 { return no_match(move fields)? }
+    let first = read_columns(src, group, used, true, near)?
+    // From here on, rows count from the first one that was read.
+    let base = near[0].0
+    let read = near[near.len() - 1].1 - base
     // The test counts columns as the file does, so stand empty ones in for those not read.
     let all: Vec<arrow.Array> = []
     let all_names: Vec<Option<arrow.Array>> = []
     for i in 0..src.schema.num_fields() {
-        all.push(.Null(arrow.NullArray.new(n)))
+        all.push(.Null(arrow.NullArray.new(read)))
         all_names.push(.None)
     }
     for k in 0..used.len() {
         all[used[k]] = std.mem.replace(mut first.arrays[k], .Null(arrow.NullArray.new(0)))
         all_names[used[k]] = std.mem.take(mut first.names[k])
     }
-    let probe = with_columns(src.schema, move all, n)?
+    let probe = with_columns(src.schema, move all, read)?
     let rows = matching_rows(probe, t, all_names)
-    if rows.len() == 0 {
-        let none: Vec<Option<arrow.Array>> = []
-        for _ in wanted { none.push(.None) }
-        return Matched { batch: arrow.RecordBatch.new_empty(move fields)?, names: move none }
+    if near.len() > 1 {
+        // Rows of skipped pages hold nothing real.
+        let k: u64 = 0
+        rows.retain { r =>
+            while near[k].1 <= r + base { k += 1 }
+            near[k].0 <= r + base
+        }
     }
+    if rows.len() == 0 { return no_match(move fields)? }
     let rest: Vec<u64> = []
     for i in wanted { if !used.contains(i) { rest.push(i) } }
-    let second = read_columns(src, group, rest, true)?
+    let there: Vec<u64> = if base == 0 { rows.clone() } else { rows.map { r => r + base } }
+    let second = read_columns(src, group, rest, true, ranges_of(there))?
+    let own: Vec<u64> = rows.map { r => r - rows[0] }
+    let close = rows.len() == rows[rows.len() - 1] - rows[0] + 1
     let cols: Vec<arrow.Array> = []
     let names: Vec<Option<arrow.Array>> = []
-    let whole = rows.len() == n
+    let whole = rows.len() == read
     for i in wanted {
         let at: Option<u64> = for k in 0..rest.len() { if rest[k] == i { break .Some(k) } } else { .None }
         if at is .Some(k) {
             if finished && second.names[k] is .Some(_) {
-                cols.push(gather_named(second.arrays[k], second.names, k, rows)?)
+                cols.push(gather_named(second.arrays[k], second.names, k, own)?)
                 names.push(.None)
             } else {
-                cols.push(if whole { std.mem.replace(mut second.arrays[k], .Null(arrow.NullArray.new(0))) } else { gather(second.arrays[k], rows, false)? })
+                cols.push(if close { std.mem.replace(mut second.arrays[k], .Null(arrow.NullArray.new(0))) } else { gather(second.arrays[k], own, false)? })
                 names.push(std.mem.take(mut second.names[k]))
             }
         } else if finished && all_names[i] is .Some(_) {
             cols.push(gather_named(probe.column(i), all_names, i, rows)?)
             names.push(.None)
         } else {
-            cols.push(if whole { probe.column(i).slice(0, n)? } else { gather(probe.column(i), rows, false)? })
+            cols.push(if whole { probe.column(i).slice(0, read)? } else { gather(probe.column(i), rows, false)? })
             names.push(all_names[i].clone())
         }
     }
-    Matched { batch: with_columns(fields, move cols, rows.len())?, names: move names, rows: if whole { [] } else { rows.clone() } }
+    Matched { batch: with_columns(fields, move cols, rows.len())?, names: move names, rows: if rows.len() == n { [] } else { move there } }
+}
+
+priv fn no_match(move fields: arrow.Schema) -> Matched fails { arrow.Error } {
+    let none: Vec<Option<arrow.Array>> = []
+    for _ in 0..fields.num_fields() { none.push(.None) }
+    Matched { batch: arrow.RecordBatch.new_empty(move fields)?, names: move none }
 }
 
 priv fn test_columns(t: Test, mut out: Vec<u64>) {
@@ -415,14 +433,15 @@ priv struct Loose {
     priv names: Vec<Option<arrow.Array>>,
 }
 
-priv fn read_columns(src: Source, group: u64, at: [u64], coded: bool) -> Loose needs { std.tasks.Tasks } fails { parquet.Error, arrow.Error } {
+/// For `keep`, see [[parquet.read_column]].
+priv fn read_columns(src: Source, group: u64, at: [u64], coded: bool, keep: [(u64, u64)]) -> Loose needs { std.tasks.Tasks } fails { parquet.Error, arrow.Error } {
     let done = std.tasks.par_map_dynamic(at, 1) { i =>
-        let c: Option<OneColumn> = try read_one(src, group, i, coded)
+        let c: Option<OneColumn> = try read_one(src, group, i, coded, keep)
         c
     }
     let out = Loose { arrays: [], names: [] }
     for c in move done {
-        let c = c ?? read_one(src, group, at[out.arrays.len()], coded)?
+        let c = c ?? read_one(src, group, at[out.arrays.len()], coded, keep)?
         out.arrays.push(move c.values)
         out.names.push(move c.names)
     }
@@ -434,15 +453,15 @@ priv struct OneColumn {
     priv names: Option<arrow.Array>,
 }
 
-priv fn read_one(src: Source, group: u64, i: u64, coded: bool) -> OneColumn needs { std.tasks.Tasks } fails { parquet.Error, arrow.Error } {
+priv fn read_one(src: Source, group: u64, i: u64, coded: bool, keep: [(u64, u64)]) -> OneColumn needs { std.tasks.Tasks } fails { parquet.Error, arrow.Error } {
     if coded && src.coded.contains(i) {
-        if parquet.read_coded(src.file, src.meta, group, i)? is .Some(c) {
+        if parquet.read_coded(src.file, src.meta, group, i, keep)? is .Some(c) {
             // Nothing stops a dictionary from listing a string twice, but grouping by codes can't have that.
             let distinct = if c.names is .Binary(x) { encode_strings(x).first_row.len() } else { 0 }
             if distinct == c.names.len() { return OneColumn { values: c.codes, names: .Some(c.names) } }
         }
     }
-    OneColumn { values: parquet.read_column(src.file, src.meta, group, i)?, names: .None }
+    OneColumn { values: parquet.read_column(src.file, src.meta, group, i, keep)?, names: .None }
 }
 
 /// Every step after the filter.
