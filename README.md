@@ -1,8 +1,15 @@
-# bloodstream
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bloodstream-dark.svg">
+  <img src="docs/assets/bloodstream.svg" alt="bloodstream" width="440">
+</picture>
+
+**A data library for the [Blood](https://github.com/anomalyco/blood) programming language.**
 
 [![tests](https://github.com/Malodeity/bloodstream/actions/workflows/tests.yml/badge.svg)](https://github.com/Malodeity/bloodstream/actions/workflows/tests.yml)
 
-**A data library for the [Blood](https://github.com/anomalyco/blood) programming language.**
+</div>
 
 [Blood](https://blood-lang.org) is a new, very fast language for building anything: apps, websites, command-line
 tools and more. `bloodstream` is a library for it that makes it good at **working with data**.
