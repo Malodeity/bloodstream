@@ -76,6 +76,11 @@ Without a `sort`, rows can come in any order once groups or joins spill.
 
 Fixed so far:
 
+- [x] **Files with long texts** open. Pages over 64 MB used to be refused, and DuckDB writes those.
+- [x] **Over 2 GB of text** in one column works, and so do blocks of over 67 million rows.
+- [x] **Broken files that claim absurd sizes** give an error. They used to crash the program.
+- [x] **Joins** work if keys are whole numbers of different sizes, or times whose zones have different names.
+- [x] **Times of day** can be filtered with text such as `08:30`.
 - [x] **Big CSV and JSON files** can be queried in one step, with `query_text_each` and `query_text_to`.
 - [x] **Unusual column types** (half-precision numbers, intervals, enums, JSON) now open.
 - [x] **LZ4 and Brotli files** now open.
@@ -136,9 +141,9 @@ python3 bench/bench.py    # every job's time and peak memory next to DuckDB's
 python3 bench/table.py    # write the saved results to docs/benchmarks.md
 ```
 
-On an M1 Pro with 16 GB, `bloodstream` was faster than DuckDB 2.0.1 in 104 of 106 jobs, and took 2 to 15%
-longer in the other two. It used less memory in 64, and up to 2.5 times more in the worst. The Mac counts
-big blocks that a program has freed but not handed back. Without those it used less in 99, and up to 1.5 times
+On an M1 Pro with 16 GB, `bloodstream` was faster than DuckDB 2.0.1 in 104 of 106 jobs, and took 3 to 17%
+longer in the other two. It used less memory in 73, and up to 1.7 times more in the worst. The Mac counts
+big blocks that a program has freed but not handed back. Without those it used less in 98, and up to 1.6 times
 more. The data is made up, and DuckDB runs SQL from Python, so try your own. [All 106 results are here](benchmarks.md).
 
 On real data, New York's 19.7 million Uber and Lyft trips of January 2024 (`fhvhv_tripdata_2024-01.parquet`),

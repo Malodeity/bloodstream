@@ -252,7 +252,7 @@ pub fn encode_footer(mut out: Vec<u8>, schema: [SchemaElement], rows: i64, group
         thrift_write_str_field(mut out, 2, mut id, text)
         out.push_byte(CT_STOP)
     }
-    thrift_write_str_field(mut out, 6, mut last_id, "bloodstream version 0.3.0 (build 0)")
+    thrift_write_str_field(mut out, 6, mut last_id, "bloodstream version 0.4.0 (build 0)")
     thrift_write_field_header(mut out, 7, mut last_id, CT_LIST)
     let leaves: u64 = 0
     for i in 0..schema.len() { if schema[i].phys_type is .Some(_) { leaves += 1 } }

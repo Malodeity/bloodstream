@@ -33,7 +33,7 @@ First, [install Blood](https://github.com/anomalyco/blood#get-started). Then mak
 
 ```sh
 blood new sales && cd sales
-blood pkg add github:Malodeity/bloodstream@v0.3.0 --caps=Fs,Scheduler
+blood pkg add github:Malodeity/bloodstream@v0.4.0 --caps=Fs,Scheduler
 ```
 
 `--caps` gives it two permissions: `Fs` to use files, and `Scheduler` to use all your cores.
@@ -117,11 +117,11 @@ M1 Pro MacBook with 16 GB of memory, `bloodstream` was faster in 104 of 106 jobs
 
 | Job | bloodstream | DuckDB |
 |---|---:|---:|
-| Read 15 million rows from Parquet | 86 | 228 |
-| Read a big CSV file | 49 | 188 |
-| Join 5 million rows with 1 million | 13 | 41 |
-| Sort 15 million rows | 518 | 565 |
-| Filter by two conditions (our slowest against DuckDB) | 62 | 54 |
+| Read 15 million rows from Parquet | 97 | 244 |
+| Read a big CSV file | 47 | 178 |
+| Join 5 million rows with 1 million | 14 | 45 |
+| Sort 15 million rows | 485 | 563 |
+| Filter by two conditions (our slowest against DuckDB) | 70 | 60 |
 
 **[See all 106 comparisons](docs/benchmarks.md)**, with memory use.
 
