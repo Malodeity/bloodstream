@@ -486,7 +486,7 @@ priv fn keys_of(dt: arrow.DataType, bytes: [u8]) -> arrow.RecordBatch fails { ar
 }
 
 test "keys match whatever their size or time zone's name" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, parquet.Fast } {
         let wide = keys_of(.Int64, [3, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0])?
         let paris = keys_of(.Timestamp { unit: .Second, timezone: .Some("Europe/Paris") }, [3, 0, 0, 0, 0, 0, 0, 0])?
         let tokyo = keys_of(.Timestamp { unit: .Second, timezone: .Some("Asia/Tokyo") }, [3, 0, 0, 0, 0, 0, 0, 0])?
@@ -499,7 +499,7 @@ test "keys match whatever their size or time zone's name" {
 }
 
 test "times of day can be filtered by text" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, parquet.Fast } {
         let b = concat(read_csv("t\n08:29:59.9\n08:30:00\n17:00:00\n")?)?
         assert filter_batch(b, when("t", .Ge, .Text("08:30")))?.num_rows() == 2
         assert filter_batch(b, when("t", .Lt, .Text("08:30:00")))?.num_rows() == 1
@@ -507,7 +507,7 @@ test "times of day can be filtered by text" {
 }
 
 test "a footer that claims absurd sizes fails, and doesn't trap" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, parquet.Fast } {
         let file = many_rows()?
         let meta = parquet.read_metadata(file)?
         let schema = schema_of(meta)?
@@ -524,7 +524,7 @@ test "a footer that claims absurd sizes fails, and doesn't trap" {
 }
 
 test "grouping in spans gives what grouping it all does" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, parquet.Fast } {
         let lines: Vec<u8> = []
         lines.push_bytes("t,k,v\n")
         // Texts and numbers show up in another order in every row group, and some are missing.

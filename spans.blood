@@ -3,7 +3,7 @@ namespace bloodstream
 
 /// Where each key goes in a lookup table with a place for every possible combination, going by the
 /// smallest and largest values in the file's footer. `None` if there are too many for that.
-priv fn table_keys(src: Source, groups: [u64], wanted: [u64], p: PiecePlan) -> Option<Vec<KeyPart>> {
+priv fn table_keys(src: Source, groups: [u64], wanted: [u64], p: PiecePlan) -> Option<Vec<KeyPart>> needs { parquet.Fast } {
     if p.key_at.len() == 0 { return .None }
     // The best string is known by its row, and rows don't stay.
     for plan in p.plans { if plan.method is .BestBytes { .. } { return .None } }
@@ -75,7 +75,7 @@ priv fn text_number(mut t: Numbered, text: [u8]) -> Option<u32> {
 /// memory. How many spans there are only depends on the file, so sums of floats do too.
 priv fn group_by_spans(
     src: Source, groups: [u64], wanted: [u64], p: PiecePlan, parts: [KeyPart], aggs: [Agg],
-) -> Option<arrow.RecordBatch> needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+) -> Option<arrow.RecordBatch> needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let rows: u64 = 0
     for g in groups { rows += src.meta.row_groups[g].num_rows.to_u64() }
     let room: u64 = 1
@@ -151,7 +151,7 @@ priv fn number_tags(tags: [u64], mut table: Vec<u32>, mut seen: Vec<u64>) -> Vec
 
 priv fn total_span(
     src: Source, groups: [u64], wanted: [u64], p: PiecePlan, parts: [KeyPart], room: u64,
-) -> Option<Tally> needs { std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
+) -> Option<Tally> needs { parquet.Fast, std.tasks.Tasks } fails { Error, parquet.Error, arrow.Error } {
     let table: Vec<u32> = Vec.filled(room, NO_CODE)
     let out = Tally { tags: [], states: [], texts: no_texts(parts.len()) }
     for plan in p.plans { out.states.push(empty_state(plan, 0)) }
