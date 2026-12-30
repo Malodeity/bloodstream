@@ -1,0 +1,292 @@
+/// What bench.py and check.py run: one job a time, named by its arguments.
+namespace driver
+
+fn load(path: str, cols: [str]) -> Vec<arrow.RecordBatch> needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, bloodstream.Error, bloodstream.parquet.Error, arrow.Error } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { let _ = try std.ReadMap.close(move file) }
+    bloodstream.read_parquet(file.view_of(), cols)?
+}
+
+fn save(path: str, b: arrow.RecordBatch) needs { std.sys.Fs } fails { std.sys.IoError, arrow.Error } {
+    let bytes = arrow.write_file_with(b.schema().to_owned(), [b.slice(0, b.num_rows())?], arrow.IpcWriteOptions {})?
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes))?
+}
+
+fn run(a: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bloodstream.Error, bloodstream.parquet.Error, arrow.Error } {
+    if a[0] == "write" || a[0] == "writet" {
+        let all = bloodstream.concat(load(a[1], [])?)?
+        let codec: bloodstream.Codec = if a[3] == "snappy" { .Snappy } else if a[3] == "zstd" { .Zstd } else { .Uncompressed }
+        let opts = bloodstream.WriteOptions { codec, row_group_rows: std.num.parse_u64_radix(a[4], 10) catch { _ => 122_880 } }
+        let times: u64 = if a[0] == "writet" { 5 } else { 1 }
+        for _ in 0..times {
+            let t = std.sys.Clock.now()
+            let out = bloodstream.write_parquet(all, opts)?
+            let mid = std.sys.Clock.now()
+            std.sys.Fs.write_atomic(a[2], out)?
+            std.sys.Stdio.write_out("${(std.sys.Clock.now() - t) / 1000}:${(mid - t) / 1000} ")?
+        }
+        return
+    }
+    if a[0] == "csvr" || a[0] == "csvrt" {
+        // csvr FILE OUT DELIMITER HEADER TYPE.. where TYPE is name=type
+        let d: [u8] = a[3]
+        let times: u64 = if a[0] == "csvrt" { 5 } else { 1 }
+        for _ in 0..times {
+            let types: Vec<(str, arrow.DataType)> = []
+            for t in a[5..a.len()] {
+                let cut = std.bytes.find_byte(t, 0, t.len(), '=')
+                let dt: arrow.DataType = match t[cut + 1..t.len()] { "text" => .Utf8, "f32" => .Float32, "i16" => .Int16, "u8" => .UInt8, "u64" => .UInt64, "dec" => .Decimal128 { precision: 20, scale: 4 }, _ => .Int64 }
+                types.push((t[0..cut].clone(), move dt))
+            }
+            let t = std.sys.Clock.now()
+            let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[1]))?
+            defer { let _ = try std.ReadMap.close(move file) }
+            let got = bloodstream.read_csv(file.view_of(), bloodstream.CsvOptions { delimiter: d[0], header: a[4] == "1", types: move types })?
+            if a[0] == "csvrt" { std.sys.Stdio.write_out("${(std.sys.Clock.now() - t) / 1000} ")? }
+            else { save(a[2], bloodstream.concat(got)?)? }
+        }
+        return
+    }
+    if a[0] == "csvw" || a[0] == "csvwt" {
+        let all = bloodstream.concat(load(a[1], [])?)?
+        let d: [u8] = a[3]
+        let times: u64 = if a[0] == "csvwt" { 5 } else { 1 }
+        for _ in 0..times {
+            let t = std.sys.Clock.now()
+            std.sys.Fs.write_atomic(a[2], bloodstream.write_csv(all, d[0])?)?
+            std.sys.Stdio.write_out("${(std.sys.Clock.now() - t) / 1000} ")?
+        }
+        return
+    }
+    if a[0] == "jsonr" || a[0] == "jsonrt" {
+        let times: u64 = if a[0] == "jsonrt" { 5 } else { 1 }
+        for _ in 0..times {
+            let t = std.sys.Clock.now()
+            let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[1]))?
+            defer { let _ = try std.ReadMap.close(move file) }
+            let got = bloodstream.read_json(file.view_of(), a[(if a[0] == "jsonrt" { a.len() } else { 3 })..a.len()])?
+            if a[0] == "jsonrt" { std.sys.Stdio.write_out("${(std.sys.Clock.now() - t) / 1000} ")? }
+            else { save(a[2], bloodstream.concat(got)?)? }
+        }
+        return
+    }
+    if a[0] == "jsonw" || a[0] == "jsonwt" {
+        let all = bloodstream.concat(load(a[1], [])?)?
+        let times: u64 = if a[0] == "jsonwt" { 5 } else { 1 }
+        for _ in 0..times {
+            let t = std.sys.Clock.now()
+            std.sys.Fs.write_atomic(a[2], bloodstream.write_json(all)?)?
+            std.sys.Stdio.write_out("${(std.sys.Clock.now() - t) / 1000} ")?
+        }
+        return
+    }
+    if a[0] == "query" {
+        return save(a[2], run_query(a[1], build_query(a[3..a.len()])?)?)?
+    }
+    if a[0] == "queryb" {
+        let all = bloodstream.concat(load(a[1], [])?)?
+        return save(a[2], bloodstream.query_batch(all, build_query(a[3..a.len()])?)?)?
+    }
+    if a[0] == "stream" || a[0] == "streamn" || a[0] == "streamt" {
+        // stream MEMORY FILE OUT args.. [with FILE LEFT_ON RIGHT_ON KIND].. ; streamn only counts rows, streamt times three runs
+        let rest: Vec<str> = []
+        let paths: Vec<str> = []
+        let ons: Vec<(str, str, str)> = []
+        let i: u64 = 4
+        while i < a.len() {
+            if a[i] == "with" {
+                paths.push(a[i + 1].clone())
+                ons.push((a[i + 2].clone(), a[i + 3].clone(), a[i + 4].clone()))
+                i += 5
+            } else {
+                rest.push(a[i].clone())
+                i += 1
+            }
+        }
+        let q = build_query(rest)?
+        let side = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(if paths.len() > 0 { paths[0] } else { a[2] }))?
+        defer { let _ = try std.ReadMap.close(move side) }
+        let joins: Vec<bloodstream.WithFile> = []
+        if paths.len() > 0 { joins.push(bloodstream.WithFile { file: side.view_of(), left_on: keys_of(ons[0].0), right_on: keys_of(ons[0].1), kind: if ons[0].2 == "left" { .Left } else { .Inner } }) }
+        let o = bloodstream.StreamOptions { memory: std.num.parse_u64_radix(a[1], 10) catch { _ => 0 }, joins: move joins }
+        if a[3].ends_with(".parquet") || a[3].ends_with(".csv") || a[3].ends_with(".json") {
+            // An output with one of these names goes through query_to
+            let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[2]))?
+            defer { let _ = try std.ReadMap.close(move file) }
+            let f: bloodstream.Format = if a[3].ends_with(".csv") { .Csv(',') } else if a[3].ends_with(".json") { .Json } else { .Parquet(bloodstream.WriteOptions {}) }
+            std.sys.Stdio.write_out("rows=${bloodstream.query_to(file.view_of(), q, o, a[3], f)?}\n")?
+            return
+        }
+        for _ in 0..(if a[0] == "streamt" { 3u64 } else { 1 }) {
+            let t = std.sys.Clock.now()
+            let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[2]))?
+            defer { let _ = try std.ReadMap.close(move file) }
+            let got: Vec<arrow.RecordBatch> = []
+            let rows: u64 = 0
+            let batches: u64 = 0
+            let keep = a[0] == "stream"
+            bloodstream.query_each(file.view_of(), q, o) { move b =>
+                rows += b.num_rows()
+                batches += 1
+                if keep { got.push(move b) }
+                true
+            }?
+            if keep { save(a[3], bloodstream.concat(got)?)? }
+            else { std.sys.Stdio.write_out(if a[0] == "streamt" { "${(std.sys.Clock.now() - t) / 1000} " } else { "rows=${rows} batches=${batches}\n" })? }
+        }
+        return
+    }
+    if a[0] == "queryt" {
+        let n = std.num.parse_u64_radix(a[1], 10) catch { _ => 3 }
+        let q = build_query(a[4..a.len()])?
+        for _ in 0..n {
+            let t = std.sys.Clock.now()
+            let _out = run_query(a[2], q)?
+            std.sys.Stdio.write_out("${(std.sys.Clock.now() - t) / 1000} ")?
+        }
+        return
+    }
+    if a[0] == "bench" {
+        // bench REPS op file _ args..: warm runs in one process, as the other tools get
+        let n = std.num.parse_u64_radix(a[1], 10) catch { _ => 3 }
+        let rest = a[2..a.len()]
+        if rest[0] == "readonly" {
+            for _ in 0..n {
+                let t = std.sys.Clock.now()
+                let _got = load(rest[1], [])?
+                std.sys.Stdio.write_out("${(std.sys.Clock.now() - t) / 1000} ")?
+            }
+            return
+        }
+        let b = bloodstream.concat(load(rest[1], [])?)?
+        let r = if rest[0] == "inner" { bloodstream.concat(load(rest[3], [])?)? } else { b.slice(0, 0)? }
+        for _ in 0..n {
+            let t = std.sys.Clock.now()
+            let _out = apply(b, r, rest)?
+            std.sys.Stdio.write_out("${(std.sys.Clock.now() - t) / 1000} ")?
+        }
+        return
+    }
+    std.sys.Stdio.eprintln("unknown job ${a[0]}")
+}
+
+fn apply(b: arrow.RecordBatch, r: arrow.RecordBatch, a: [str]) -> arrow.RecordBatch needs { std.tasks.Tasks }
+    fails { bloodstream.Error, arrow.Error } {
+    match a[0] {
+        "read" => b.slice(0, b.num_rows())?,
+        "sort" => bloodstream.sort_batch(b, [
+            bloodstream.SortKey { column: a[3].clone(), descending: a[4] == "desc", nulls_first: a[5] == "first" },
+        ])?,
+        "group" => bloodstream.group_by(b, if a[4] == "-" { keys_of(a[3]) } else { keys_of("${a[3]},${a[4]}") }, [
+            bloodstream.Agg { op: .CountRows, name: "rows" },
+            bloodstream.Agg { op: .Count, column: a[5].clone(), name: "count" },
+            bloodstream.Agg { op: .Sum, column: a[5].clone(), name: "sum" },
+            bloodstream.Agg { op: .Mean, column: a[5].clone(), name: "mean" },
+            bloodstream.Agg { op: .Min, column: a[5].clone(), name: "min" },
+            bloodstream.Agg { op: .Max, column: a[5].clone(), name: "max" },
+        ])?,
+        "group1" => bloodstream.group_by(b, keys_of(a[3]), [
+            bloodstream.Agg { op: .Sum, column: a[4].clone(), name: "sum" },
+            bloodstream.Agg { op: .CountRows, name: "rows" },
+        ])?,
+        "minmax" => bloodstream.group_by(b, keys_of(a[3]), [
+            bloodstream.Agg { op: .Min, column: a[4].clone(), name: "min" },
+            bloodstream.Agg { op: .Max, column: a[4].clone(), name: "max" },
+        ])?,
+        _ => {
+            bloodstream.join(b, r, keys_of(a[4]), keys_of(a[4]), if a[0] == "left" { .Left } else { .Inner })?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        try { run(std.os.args())?; 0u8 } catch {
+            bloodstream.Error.Overflow => { std.sys.Stdio.eprintln("Overflow"); 3u8 }
+            bloodstream.parquet.Error.UnsupportedType { .. } => 4u8
+            bloodstream.parquet.Error.UnsupportedSchema { .. } => 4u8
+            bloodstream.Error.UnsupportedType { column } => { std.sys.Stdio.eprintln("unsupported ${column}"); 2u8 }
+            bloodstream.Error.ColumnNotFound { name } => { std.sys.Stdio.eprintln("no column ${name}"); 2u8 }
+            bloodstream.Error.FilterMismatch { column } => { std.sys.Stdio.eprintln("filter ${column}"); 2u8 }
+            _ => 2u8
+        }
+    }
+}
+
+priv fn keys_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.split(",") { out.push(p.clone()) }
+    out
+}
+
+priv fn build_filter(a: [str], mut at: u64) -> bloodstream.Filter {
+    let k = a[at].clone()
+    at += 1
+    if k == "all" || k == "any" {
+        let n = std.num.parse_u64_radix(a[at], 10) catch { _ => 0 }
+        at += 1
+        let fs: Vec<bloodstream.Filter> = []
+        for _ in 0..n { fs.push(build_filter(a, mut at)) }
+        return if k == "all" { .All(move fs) } else { .Any(move fs) }
+    }
+    let column = a[at].clone()
+    at += 1
+    if k == "null" { return .IsNull { column } }
+    if k == "notnull" { return .NotNull { column } }
+    let k = a[at].clone()
+    at += 1
+    let op: bloodstream.Op = if k == "eq" { .Eq } else if k == "ne" { .Ne } else if k == "lt" { .Lt } else if k == "le" { .Le } else if k == "gt" { .Gt } else { .Ge }
+    let kind = a[at].clone()
+    let s = a[at + 1].clone()
+    at += 2
+    let v: bloodstream.Value = if kind == "i" { .Int(std.num.parse_i64(s) catch { _ => 0 }) }
+        else if kind == "f" { .Float(if s == "nan" { std.f64.from_bits(0x7ff8_0000_0000_0000) } else { std.num.parse_f64(s) catch { _ => 0.0 } }) }
+        else if kind == "b" { .Bool(s == "true") } else { .Text(move s) }
+    bloodstream.when(column, op, v)
+}
+
+fn build_query(a: [str]) -> bloodstream.Query needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, bloodstream.Error, bloodstream.parquet.Error, arrow.Error } {
+    let q = bloodstream.Query {}
+    let at: u64 = 0
+    while at < a.len() {
+        let k = a[at].clone()
+        at += 1
+        if k == "where" { q.filter = .Some(build_filter(a, mut at)) }
+        else if k == "having" { q.having = .Some(build_filter(a, mut at)) }
+        else if k == "group" { q.group = keys_of(a[at]); at += 1 }
+        else if k == "select" { q.select = keys_of(a[at]); at += 1 }
+        else if k == "limit" { q.limit = .Some(std.num.parse_u64_radix(a[at], 10) catch { _ => 0 }); at += 1 }
+        else if k == "aggs" {
+            for p in keys_of(a[at]) {
+                let f: Vec<str> = []
+                for x in p.split(":") { f.push(x.clone()) }
+                let op: bloodstream.AggOp = if f[0] == "sum" { .Sum } else if f[0] == "rows" { .CountRows } else if f[0] == "count" { .Count }
+                    else if f[0] == "mean" { .Mean } else if f[0] == "min" { .Min } else { .Max }
+                q.aggs.push(bloodstream.Agg { op, column: f[1].clone(), name: f[2].clone() })
+            }
+            at += 1
+        } else if k == "sort" {
+            for p in keys_of(a[at]) {
+                let f: Vec<str> = []
+                for x in p.split(":") { f.push(x.clone()) }
+                q.sort.push(bloodstream.SortKey { column: f[0].clone(), descending: f[1] == "desc", nulls_first: f[2] == "first" })
+            }
+            at += 1
+        } else if k == "join" {
+            let b = bloodstream.concat(load(a[at], [])?)?
+            q.joins.push(bloodstream.With { batch: move b, left_on: keys_of(a[at + 1]), right_on: keys_of(a[at + 2]), kind: if a[at + 3] == "left" { .Left } else { .Inner } })
+            at += 4
+        }
+    }
+    q
+}
+
+fn run_query(path: str, q: bloodstream.Query) -> arrow.RecordBatch needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, bloodstream.Error, bloodstream.parquet.Error, arrow.Error } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { let _ = try std.ReadMap.close(move file) }
+    bloodstream.query(file.view_of(), q)?
+}

@@ -4,5 +4,6 @@ Package {
     version: "0.1.0"
     src: "."
     caps: [.Fs, .Scheduler]
+    test_caps: [.Clock, .Stdio]
     deps: [Dep { name: "arrow", source: .Blood }, Dep { name: "snappy", source: .Blood }]
 }

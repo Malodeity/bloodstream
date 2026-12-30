@@ -297,8 +297,8 @@ priv struct LeafData {
 /// Decode column `col` of row group `rg` into an Arrow array.
 ///
 /// `keep` lists the rows that matter, as ranges in order that don't touch. The array then goes from
-/// the first range's start to the last one's end, and pages in between without any of those rows may
-/// be skipped, with zeros for values. Empty means every row matters.
+/// the first range's start to the last one's end, and the rows in between that aren't in a range may
+/// be skipped, with zeros or empty strings for values. Empty means every row matters.
 pub fn read_column(
     file: [u8],
     meta: FileMetaData,
@@ -536,7 +536,7 @@ priv fn read_leaf(file: [u8], meta: FileMetaData, rg: u64, col: u64, coded: bool
         } else if pt == .Boolean {
             append_bool_page(pp, pay, sc.def_bits, mut sc.codes, mut bools)?
         } else {
-            append_bytes_page(pp, pay, scan.dict_len, sc.def_bits, sc.dict_str_data, sc.dict_str_off,
+            append_bytes_page(pp, pay, keep, read - pp.entries, scan.dict_len, sc.def_bits, sc.dict_str_data, sc.dict_str_off,
                 mut sc.codes, mut values, mut offsets)?
         }
     }
@@ -716,6 +716,8 @@ priv fn append_codes_page(
 priv fn append_bytes_page(
     pp: PreparedPage,
     pay: [u8],
+    keep: [(u64, u64)],
+    base: u64,
     dict_len: Option<u64>,
     def_bits: [u64],
     dict_data: [u8],
@@ -737,15 +739,24 @@ priv fn append_bytes_page(
         data.resize_u8(end, 0)
         let dst: [u8] = data.slice_mut(0, end)
         let pos: u64 = 0
+        // The first range that isn't behind.
+        let near = if keep.len() > 1 { std.slice.partition_point(keep, { r => r.1 <= base }) } else { 0 }
         for_each_valid(pp, def_bits) { row, _ =>
             for i in next..row { std.bytes.store_u32_le_slice(mut ends, i * 4, at.to_u32()) }
             if pos + 4 > pay.len() { fail Error.Truncated }
             let len = std.bytes.load_u32_le(pay, pos).to_u64()
             pos += 4
             if len > pay.len() - pos || len > end - at { fail Error.Truncated }
-            copy_value(pay, pos, len, mut dst, at)
+            let wanted = true
+            if keep.len() > 1 {
+                while near < keep.len() && keep[near].1 <= base + row { near += 1 }
+                wanted = near < keep.len() && keep[near].0 <= base + row
+            }
+            if wanted {
+                copy_value(pay, pos, len, mut dst, at)
+                at += len
+            }
             pos += len
-            at += len
             std.bytes.store_u32_le_slice(mut ends, row * 4, at.to_u32())
             next = row + 1
         }

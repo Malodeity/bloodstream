@@ -343,3 +343,57 @@ test "broken CSV and JSON fail" {
         assert json is .None
     }
 }
+
+/// 30,000 rows that no small budget can hold.
+priv fn many_rows() -> Vec<u8> needs { std.tasks.Tasks } fails { Error, arrow.Error } {
+    let ids: Vec<u8> = []
+    let keys: Vec<u8> = []
+    for i in 0..30_000 {
+        ids.push_u64_le(i)
+        keys.push_u64_le(i * 7919 % 10_007)
+    }
+    let none = arrow.NullBuffer.none(30_000)
+    let b = arrow.RecordBatch.new(
+        arrow.Schema.new([arrow.Field.new("id", .Int64, true), arrow.Field.new("k", .Int64, true)]),
+        [
+            .Primitive(arrow.PrimitiveArray.from_parts(.Int64, buffer_of(move ids), none.clone(), 0, 30_000)?),
+            .Primitive(arrow.PrimitiveArray.from_parts(.Int64, buffer_of(move keys), move none, 0, 30_000)?),
+        ],
+    )?
+    write_parquet(b, WriteOptions { row_group_rows: 1000 })?
+}
+
+test "query_each gives the same answers when it has to spill" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let file = many_rows()?
+        let by_key: Vec<SortKey> = [SortKey { column: "k" }, SortKey { column: "id", descending: true }]
+        let totals: Vec<Agg> = [Agg { op: .Sum, column: "id", name: "sum" }, Agg { op: .CountRows, name: "n" }]
+        for q in [Query { sort: by_key }, Query { group: ["k"], aggs: totals, sort: [SortKey { column: "k" }] }] {
+            let got: Vec<arrow.RecordBatch> = []
+            query_each(file, q, StreamOptions { memory: 60_000 }) { move b =>
+                got.push(move b)
+                true
+            }?
+            assert got.len() > 1
+            assert write_json(concat(got)?)? == write_json(query(file, q)?)?
+        }
+    }
+}
+
+test "query_to writes a file that reads back the same" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path = "/tmp/bloodstream-test-query-to.parquet"
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let q = Query { sort: [SortKey { column: "k" }, SortKey { column: "id" }] }
+        let rows = query_to(many_rows()?, q, StreamOptions { memory: 60_000 }, path, .Parquet(WriteOptions {}))?
+        assert rows == 30_000
+        assert write_json(concat(read_parquet(std.sys.Fs.read(path)?, [])?)?)? == write_json(query(many_rows()?, q)?)?
+    }
+}
+
+test "ranges of rows to read merge, overlap and leave gaps" {
+    assert common_ranges([(0, 10), (20, 30)], [(5, 25)]) == [(5, 10), (20, 25)]
+    assert common_ranges([(0, 10)], [(10, 20)]).len() == 0
+    assert ranges_of([3, 4, 900, 5000]) == [(3, 5), (900, 901), (5000, 5001)]
+    assert ranges_of([3, 4, 6, 7]) == [(3, 8)]
+}

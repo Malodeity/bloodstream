@@ -13,11 +13,11 @@ Parquet into Blood's standard `arrow.RecordBatch`, so any package that speaks `a
 `bloodstream` is a Git package: Blood fetches the source and compiles it into your program.
 
 ```sh
-blood pkg add github:OWNER/bloodstream@v0.1.0 --caps=Scheduler
+blood pkg add github:OWNER/bloodstream@v0.1.0 --caps=Fs,Scheduler
 blood pkg add arrow
 ```
 
-`--caps=Scheduler` lets `bloodstream` use all your cores. You need `arrow` as well if your code names its
+`Scheduler` lets `bloodstream` use all your cores, and `Fs` lets it use temporary files and write results. You need `arrow` as well if your code names its
 types, such as `arrow.RecordBatch`.
 
 ## Use it
@@ -42,8 +42,8 @@ fn top_cities(path: str) -> arrow.RecordBatch
 }
 ```
 
-`query` reads as little of the file as it can: only the columns it needs, and only the row groups that
-can hold a match. A `Query` can also have `joins`, `having` and `select`. `query_batch` runs the same
+`query` reads as little of the file as it can: only the columns it needs, and only the row groups, and
+pages if the file has a page index, that can hold a match. A `Query` can also have `joins`, `having` and `select`. `query_batch` runs the same
 on a batch you already have.
 
 Mapping the file lets every core read its own part. `std.sys.Fs.read` works too, but copies the
@@ -61,9 +61,32 @@ pub fn main() -> u8 {
 
 Set `BLOOD_THREADS` to limit the threads. Results are the same whatever the number.
 
+### Data bigger than memory
+
+`query_each` runs a query on a Parquet file of any size and hands you the result a batch at a time.
+`query_to` writes it to a Parquet, CSV or JSON file instead:
+
+```blood
+bloodstream.query_to(file.view_of(), q, bloodstream.StreamOptions {}, "by_city.parquet", .Parquet(bloodstream.WriteOptions {}))?
+
+bloodstream.query_each(file.view_of(), q, bloodstream.StreamOptions { memory: 2 << 30 }) { move batch =>
+    rows += batch.num_rows()
+    true // false stops early
+}?
+```
+
+Sorts, groups and joins that don't fit in `memory` move to temporary files in `temp_dir` (`/var/tmp`
+unless you set it). `memory` is a target in bytes, not a hard cap. Left at 0, it's half the machine's
+memory where that can be read (Linux, containers included), and 512 MB for each core elsewhere. To join with another file
+that may be too big for memory, list it in `StreamOptions.joins`.
+
+Without a `sort`, rows can come in any order once groups or joins spill.
+
 | Function | Does |
 |---|---|
 | `query(file, query)`, `query_batch(batch, query)` | Filter, join, group, sort and limit in one go |
+| `query_each(file, query, options, each)` | The same for files and results bigger than memory, a batch at a time |
+| `query_to(file, query, options, path, format)` | The same, written to a file. Returns the number of rows |
 | `read_parquet(file, columns)` | One batch per row group. Decodes only the columns you name; `[]` means all |
 | `read_schema(file)` | The file's Arrow schema, without reading data |
 | `write_parquet(batch, options)` | The bytes of a Parquet file. Snappy unless you pick `Zstd` or `Uncompressed` |
@@ -100,7 +123,22 @@ std.sys.Fs.write_atomic("top.parquet", bloodstream.write_parquet(top)?)?
   times finer than a microsecond, stay text. Integers too big for 64 bits become floats unless you give a type.
 - **CSV and JSON:** binary columns can't be written.
 - **Checksums:** page CRCs aren't checked, so some corruption inside a page goes unnoticed.
-- **Memory:** the whole file and result must fit.
+- **Memory:** only `query_each` and `query_to` handle data that doesn't fit, and only from Parquet. They
+  read whole row groups, so a file with huge ones needs more memory.
+- **GPU:** not used. Blood v0.0.26 has no way to run work on one: its `gpu` package is an interface with
+  a simulator behind it. Metal, the way in on a Mac, also has no 64-bit floats, so sums of them would differ.
+  More cores and memory are picked up without any setting.
+
+## Checks
+
+```sh
+blood test .
+python3 bench/check.py    # random queries, compared with DuckDB's answers
+python3 bench/bench.py    # every job's time and peak memory next to DuckDB's
+```
+
+`bench.py` exits with 1 if a job falls behind DuckDB, or is much slower than in `bench/results.json`.
+The scripts need `blood` on the `PATH`, and Python with `duckdb`, `numpy` and `pyarrow`.
 
 ## Licence
 
