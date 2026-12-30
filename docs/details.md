@@ -133,12 +133,13 @@ provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, bloodstream.parqu
 blood test .
 python3 bench/check.py    # random queries, compared with DuckDB's answers
 python3 bench/bench.py    # every job's time and peak memory next to DuckDB's
+python3 bench/table.py    # write the saved results to docs/benchmarks.md
 ```
 
 On an M1 Pro with 16 GB, `bloodstream` was faster than DuckDB 2.0.1 in 104 of 106 jobs, and took 2 to 15%
 longer in the other two. It used less memory in 64, and up to 2.5 times more in the worst. The Mac counts
 big blocks that a program has freed but not handed back. Without those it used less in 99, and up to 1.5 times
-more. The data is made up, and DuckDB runs SQL from Python, so try your own.
+more. The data is made up, and DuckDB runs SQL from Python, so try your own. [All 106 results are here](benchmarks.md).
 
 On real data, New York's 19.7 million Uber and Lyft trips of January 2024 (`fhvhv_tripdata_2024-01.parquet`),
 it gave the same answers in all 13 queries tried. It was 4 to 93% faster in 11, level in one, and took 5% longer

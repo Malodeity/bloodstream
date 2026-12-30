@@ -119,9 +119,11 @@ M1 Pro MacBook with 16 GB of memory, `bloodstream` was faster in 104 of 106 jobs
 |---|---:|---:|
 | Read 15 million rows from Parquet | 86 | 228 |
 | Read a big CSV file | 49 | 188 |
-| Join a million rows | 13 | 41 |
+| Join 5 million rows with 1 million | 13 | 41 |
 | Sort 15 million rows | 518 | 565 |
 | Filter by two conditions (our slowest against DuckDB) | 62 | 54 |
+
+**[See all 106 comparisons](docs/benchmarks.md)**, with memory use.
 
 It gives the same answers too: we check it against DuckDB with thousands of random questions, and with 19.7 million
 real New York taxi trips.
