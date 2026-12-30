@@ -13,7 +13,7 @@ Parquet into Blood's standard `arrow.RecordBatch`, so any package that speaks `a
 `bloodstream` is a Git package: Blood fetches the source and compiles it into your program.
 
 ```sh
-blood pkg add github:OWNER/bloodstream@v0.1.0 --caps=Fs,Scheduler
+blood pkg add github:Malodeity/bloodstream@v0.1.0 --caps=Fs,Scheduler
 blood pkg add arrow
 ```
 
@@ -126,7 +126,7 @@ that loop, rewritten from Google's C++ in C. On one core of an M1 Pro it unpacke
 whole queries, that made `with-c` 1 to 12% faster in four that use text, and 9% slower at reading plain columns.
 
 ```sh
-blood pkg add github:OWNER/bloodstream --branch with-c --caps=Fs,Scheduler --allow-ffi
+blood pkg add github:Malodeity/bloodstream --branch with-c --caps=Fs,Scheduler --allow-ffi
 ```
 
 ```blood
